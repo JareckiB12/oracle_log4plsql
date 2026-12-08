@@ -19,6 +19,7 @@ COPY --from=builder /build/target/poller.jar /app/poller.jar
 
 USER poller
 
+VOLUME ["/var/lib/poller"]
 EXPOSE 8081
 
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-Dsun.net.inetaddr.ttl=10", "-jar", "/app/poller.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-Dsun.net.inetaddr.ttl=10", "-jar", "/app/poller.jar"]

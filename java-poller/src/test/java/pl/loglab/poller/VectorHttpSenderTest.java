@@ -12,6 +12,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -24,7 +25,6 @@ class VectorHttpSenderTest {
         AtomicInteger fallbackHits = new AtomicInteger(0);
         AtomicInteger splitHits = new AtomicInteger(0);
 
-        // Mock primary (HAProxy zwraca 503 — symulacja awarii HAProxy)
         HttpServer primaryServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         primaryServer.createContext("/ingest", ex -> {
             primaryHits.incrementAndGet();
@@ -33,7 +33,6 @@ class VectorHttpSenderTest {
         });
         primaryServer.start();
 
-        // Mock fallback (Vector działający: 413 dla paczek > 40B, 400 dla poison, 200 dla reszty)
         HttpServer fallbackServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         fallbackServer.createContext("/ingest", ex -> {
             byte[] body = ex.getRequestBody().readAllBytes();
@@ -68,15 +67,13 @@ class VectorHttpSenderTest {
                  VectorHttpSender sender = new VectorHttpSender(vCfg, store, new SimpleMeterRegistry())) {
                 sender.start();
 
-                // 1. Paczka 2-elementowa (>45B) -> primary 503 -> failover -> 413 split -> 2x 200 OK
                 byte[] bigArr = VectorHttpSender.gzip(
                         "[{\"id\":1,\"msg\":\"aaaaaaaaaaaaaaaaaaaa\"},{\"id\":2,\"msg\":\"bbbbbbbbbbbbbbbbbbbb\"}]"
                                 .getBytes(StandardCharsets.UTF_8));
-                store.enqueue("PDB_ERP_PROD", "prod", "tier1", 1, 2, 2, bigArr);
+                store.enqueue("PDB_ERP_PROD", "prod", "tier1", 0, 1, 2, 2, bigArr);
 
-                // 2. Poison pill -> 400 -> po 2 próbach trafia do DLQ
                 byte[] poison = VectorHttpSender.gzip("[{\"id\":3,\"msg\":\"poison\"}]".getBytes(StandardCharsets.UTF_8));
-                store.enqueue("PDB_ERP_PROD", "prod", "tier1", 3, 3, 1, poison);
+                store.enqueue("PDB_ERP_PROD", "prod", "tier1", 0, 3, 3, 1, poison);
 
                 long deadline = System.currentTimeMillis() + 8000;
                 while (System.currentTimeMillis() < deadline
@@ -84,15 +81,77 @@ class VectorHttpSenderTest {
                     Thread.sleep(100);
                 }
 
-                assertTrue(primaryHits.get() >= 1, "Primary powinien zostać przetestowany przed otwarciem CB");
-                assertTrue(splitHits.get() >= 1, "Fallback powinien zwrócić 413 i wymusić split paczki");
-                assertEquals(2, fallbackHits.get(), "Po podziale obie mniejsze paczki powinny otrzymać 200 OK");
-                assertEquals(1, store.getDlqBatchCount(), "Poison pill powinien trafić do DLQ");
-                assertEquals(0, store.getQueuedBatchCount(), "Kolejka powinna być pusta");
+                assertTrue(primaryHits.get() >= 1);
+                assertTrue(splitHits.get() >= 1);
+                assertEquals(2, fallbackHits.get());
+                assertEquals(1, store.getDlqBatchCount());
+                assertEquals(0, store.getQueuedBatchCount());
             }
         } finally {
             primaryServer.stop(0);
             fallbackServer.stop(0);
+        }
+    }
+
+    @Test
+    void halfOpenCircuitBreakerDoesNotGetStuckOnHttp400(@TempDir Path tempDir) throws Exception {
+        // Pkt 9 z review: 1. żądanie daje 503 (otwiera CB), po openDurationMs sonda HALF_OPEN dostaje 400
+        // i MUSI zamknąć Circuit Breaker (CLOSED), żeby kolejne poprawne paczki przeszły normalnie!
+        AtomicInteger callNum = new AtomicInteger(0);
+        AtomicInteger okCount = new AtomicInteger(0);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/ingest", ex -> {
+            byte[] body = ex.getRequestBody().readAllBytes();
+            String json = new String(VectorHttpSender.gunzip(body), StandardCharsets.UTF_8);
+            int n = callNum.incrementAndGet();
+            if (n == 1) {
+                ex.sendResponseHeaders(503, -1); // Otwiera CB
+            } else if (json.contains("bad")) {
+                ex.sendResponseHeaders(400, -1); // Sonda HALF_OPEN dostaje 400 -> musi zamknąć CB!
+            } else {
+                okCount.incrementAndGet();
+                ex.sendResponseHeaders(200, -1);
+            }
+            ex.close();
+        });
+        server.start();
+
+        try {
+            PollerConfig.BufferConfig bCfg = new PollerConfig.BufferConfig();
+            bCfg.dataDir = tempDir.toString();
+
+            PollerConfig.VectorConfig vCfg = new PollerConfig.VectorConfig();
+            vCfg.primaryEndpoints = List.of("http://127.0.0.1:" + server.getAddress().getPort() + "/ingest");
+            vCfg.circuitFailureThreshold = 1;
+            vCfg.circuitOpenDurationMs = 1000;
+            vCfg.senderConcurrency = 1;
+            vCfg.poisonPillMaxAttempts = 1;
+            vCfg.retryInitialBackoffMs = 250;
+
+            try (SegmentWalBufferStore store = new SegmentWalBufferStore(bCfg);
+                 VectorHttpSender sender = new VectorHttpSender(vCfg, store, new SimpleMeterRegistry())) {
+                sender.start();
+
+                byte[] bad = VectorHttpSender.gzip("[{\"id\":1,\"msg\":\"bad\"}]".getBytes(StandardCharsets.UTF_8));
+                byte[] good = VectorHttpSender.gzip("[{\"id\":2,\"msg\":\"good\"}]".getBytes(StandardCharsets.UTF_8));
+                store.enqueue("PDB_ERP_PROD", "prod", "tier1", 0, 1, 1, 1, bad);
+                store.enqueue("PDB_ERP_PROD", "prod", "tier1", 0, 2, 2, 1, good);
+
+                long deadline = System.currentTimeMillis() + 8000;
+                while (System.currentTimeMillis() < deadline && okCount.get() < 1) {
+                    Thread.sleep(100);
+                }
+
+                assertEquals(1, okCount.get(), "Circuit breaker nie może utknąć w HALF_OPEN po odpowiedzi HTTP 400");
+                assertEquals(1, store.getDlqBatchCount());
+
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> eps = (List<Map<String, Object>>) sender.statusSnapshot().get("endpoints");
+                assertEquals("CLOSED", eps.get(0).get("state"));
+            }
+        } finally {
+            server.stop(0);
         }
     }
 }

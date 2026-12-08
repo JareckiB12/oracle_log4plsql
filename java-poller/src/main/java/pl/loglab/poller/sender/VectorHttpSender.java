@@ -35,15 +35,22 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Wielowątkowy sender HTTP (Virtual Threads + JDK 21 HttpClient) z:
- * - grupą primary (HAProxy) + opcjonalną grupą fallback (bezpośrednie węzły Vectora),
- * - niezależnym Circuit Breakerem per endpoint (i automatycznym powrotem na primary po recovery),
- * - obsługą 429 (Retry-After + backoff), 413 (automatyczny split paczki na pół), 400/422 -> DLQ,
- * - gwarancją at-least-once (ack w WAL dopiero po HTTP 2xx).
+ * Wielowątkowy sender HTTP (Virtual Threads + JDK 21 HttpClient).
+ *
+ * Wdrożone poprawki z review (Etap 1 + Etap 2):
+ * - Circuit Breaker ZAWSZE zamykany (recordSuccess) przy 400/422 i 413->DLQ (nigdy nie utyka w HALF_OPEN — pkt 9),
+ * - hasAnyClosedEndpoint() nie traktuje HALF_OPEN jako wolnego dla innych wątków (pkt 9),
+ * - brak busy-spinu przy SIGTERM: pętla while (running.get()), niewysłane paczki czekają bezpiecznie w WAL (pkt 10),
+ * - błędy lokalnego dysku (loadPayload/ack/moveToDlq) oddzielone od błędów sieciowych (nie karzą endpointu — pkt 11),
+ * - loadPayload(batch) obsługuje hybrydową kolejkę dyskową (pkt 13),
+ * - 413 split: poprawne minId/maxId dla obu połówek, ackSplitParent bez przedwczesnego przesuwania ackedId, czyszczenie map prób,
+ * - limit 1 KB na body odpowiedzi w DLQ, cap 300s na Retry-After, System.nanoTime() w sleepInterruptible.
  */
 public class VectorHttpSender implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(VectorHttpSender.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final int MAX_ERROR_BODY_CHARS = 1024;
+    private static final long MAX_RETRY_AFTER_MS = 300_000L;
 
     private final PollerConfig.VectorConfig cfg;
     private final BufferStore bufferStore;
@@ -110,28 +117,29 @@ public class VectorHttpSender implements AutoCloseable {
     }
 
     private void senderLoop(int workerId) {
-        while (running.get() || bufferStore.getQueuedBatchCount() > 0) {
-            QueuedBatch batch;
-            try {
-                batch = bufferStore.poll(500, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            if (batch == null) {
-                if (!running.get()) {
+        try {
+            // Pkt 10: podczas zamykania nie próbuj opróżniać całego WAL (brak busy-spinu — dane są trwałe na dysku!)
+            while (running.get()) {
+                QueuedBatch batch;
+                try {
+                    batch = bufferStore.poll(500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     break;
                 }
-                continue;
+                if (batch == null) {
+                    continue;
+                }
+                deliverBatch(batch);
             }
-            deliverBatch(batch);
+        } catch (Throwable fatal) {
+            log.error("Krytyczny błąd w sender workerze #{}", workerId, fatal);
         }
     }
 
     private void deliverBatch(QueuedBatch batch) {
         EndpointCircuitBreaker endpoint = selectEndpoint();
         if (endpoint == null) {
-            // Wszystkie endpointy (primary + fallback) mają otwarty Circuit Breaker — odłóż paczkę i odczekaj backoff
             int retries = batchRetryAttempts.merge(batch.batchId(), 1, Integer::sum);
             long waitMs = computeBackoffMs(retries);
             bufferStore.requeue(batch);
@@ -139,8 +147,36 @@ public class VectorHttpSender implements AutoCloseable {
             return;
         }
 
+        // Krok 1: odczyt payloadu z RAM lub z dysku WAL (błąd dysku nie może karać endpointu HTTP!)
+        byte[] payloadGz;
         try {
-            SendResult result = sendPayload(endpoint, batch.payloadGz());
+            payloadGz = bufferStore.loadPayload(batch);
+        } catch (IOException ioEx) {
+            log.error("Błąd odczytu payloadu z WAL dla batchId={} (db={}): {}",
+                    batch.batchId(), batch.dbName(), ioEx.getMessage());
+            bufferStore.requeue(batch);
+            sleepInterruptible(1000L);
+            return;
+        }
+
+        // Krok 2: wysyłka HTTP (tylko błędy tej fazy dotyczą Circuit Breakera endpointu!)
+        SendResult result;
+        try {
+            result = sendPayload(endpoint, payloadGz);
+        } catch (Exception ex) {
+            endpoint.recordFailure(ex.getClass().getSimpleName() + ": " + ex.getMessage());
+            int retries = batchRetryAttempts.merge(batch.batchId(), 1, Integer::sum);
+            bufferStore.requeue(batch);
+            if (hasAnyClosedEndpoint()) {
+                sleepInterruptible(100L);
+            } else {
+                sleepInterruptible(computeBackoffMs(retries));
+            }
+            return;
+        }
+
+        // Krok 3: obsługa odpowiedzi HTTP + zapis ack/DLQ w lokalnym buforze
+        try {
             if (result.statusCode >= 200 && result.statusCode < 300) {
                 endpoint.recordSuccess();
                 bufferStore.ack(batch);
@@ -158,23 +194,30 @@ public class VectorHttpSender implements AutoCloseable {
             }
 
             if (result.statusCode == 413) {
-                // Payload Too Large -> spróbuj podzielić paczkę na pół i wysłać obie części
+                // Pkt 9: serwer odpowiedział HTTP 413 -> endpoint działa, więc zamknij HALF_OPEN!
+                endpoint.recordSuccess();
                 log.warn("HTTP 413 dla batchId={} ({} zdarzeń) — dzielę paczkę na pół",
                         batch.batchId(), batch.eventCount());
-                if (handlePayloadTooLarge(batch)) {
-                    endpoint.recordSuccess();
+                if (handlePayloadTooLarge(batch, payloadGz)) {
+                    batchBadRequestAttempts.remove(batch.batchId());
+                    batchRetryAttempts.remove(batch.batchId());
                     return;
                 }
+                batchBadRequestAttempts.remove(batch.batchId());
+                batchRetryAttempts.remove(batch.batchId());
                 bufferStore.moveToDlq(batch, "HTTP 413 — pojedyncze zdarzenie przekracza limit rozmiaru");
                 metrics.counter("poller_dlq_batches_total", "db", batch.dbName()).increment();
                 return;
             }
 
             if (result.statusCode == 400 || result.statusCode == 422) {
+                // Pkt 9: 400/422 to błąd payloadu, nie awaria endpointu — ZAWSZE wywołaj recordSuccess()!
+                endpoint.recordSuccess();
                 int badAttempts = batchBadRequestAttempts.merge(batch.batchId(), 1, Integer::sum);
                 if (badAttempts >= cfg.poisonPillMaxAttempts) {
                     batchBadRequestAttempts.remove(batch.batchId());
-                    bufferStore.moveToDlq(batch, "HTTP " + result.statusCode + ": " + result.body);
+                    batchRetryAttempts.remove(batch.batchId());
+                    bufferStore.moveToDlq(batch, "HTTP " + result.statusCode + ": " + truncate(result.body, MAX_ERROR_BODY_CHARS));
                     metrics.counter("poller_dlq_batches_total", "db", batch.dbName()).increment();
                     return;
                 }
@@ -186,37 +229,32 @@ public class VectorHttpSender implements AutoCloseable {
             if (result.statusCode == 429) {
                 endpoint.recordFailure("HTTP 429 Too Many Requests");
                 long waitMs = result.retryAfterMs > 0
-                        ? result.retryAfterMs
+                        ? Math.min(result.retryAfterMs, MAX_RETRY_AFTER_MS)
                         : computeBackoffMs(batchRetryAttempts.merge(batch.batchId(), 1, Integer::sum));
                 bufferStore.requeue(batch);
                 sleepInterruptible(waitMs);
                 return;
             }
 
-            // 5xx lub inny błąd przejściowy -> otwórz circuit breaker dla tego endpointu i ponów (może trafić na fallback!)
+            // 5xx lub inny błąd przejściowy
             endpoint.recordFailure("HTTP " + result.statusCode);
             int retries = batchRetryAttempts.merge(batch.batchId(), 1, Integer::sum);
             bufferStore.requeue(batch);
-            // Jeśli istnieje inny dostępny endpoint (np. fallback po awarii HAProxy), nie czekaj długo!
-            if (hasAnyAvailableEndpoint()) {
+            if (hasAnyClosedEndpoint()) {
                 sleepInterruptible(100L);
             } else {
                 sleepInterruptible(computeBackoffMs(retries));
             }
-        } catch (Exception ex) {
-            endpoint.recordFailure(ex.getClass().getSimpleName() + ": " + ex.getMessage());
-            int retries = batchRetryAttempts.merge(batch.batchId(), 1, Integer::sum);
+        } catch (IOException localDiskEx) {
+            // Pkt 11: lokalny błąd zapisu ack/DLQ nie karze endpointu HTTP
+            log.error("Lokalny błąd bufora przy finalizacji batchId={}: {}", batch.batchId(), localDiskEx.getMessage());
             bufferStore.requeue(batch);
-            if (hasAnyAvailableEndpoint()) {
-                sleepInterruptible(100L);
-            } else {
-                sleepInterruptible(computeBackoffMs(retries));
-            }
+            sleepInterruptible(1000L);
         }
     }
 
-    private boolean handlePayloadTooLarge(QueuedBatch batch) throws IOException {
-        byte[] rawJson = gunzip(batch.payloadGz());
+    private boolean handlePayloadTooLarge(QueuedBatch batch, byte[] payloadGz) throws IOException {
+        byte[] rawJson = gunzip(payloadGz);
         JsonNode root = MAPPER.readTree(rawJson);
         if (!root.isArray() || root.size() <= 1) {
             return false;
@@ -224,17 +262,35 @@ public class VectorHttpSender implements AutoCloseable {
         int mid = root.size() / 2;
         List<JsonNode> left = new ArrayList<>(mid);
         List<JsonNode> right = new ArrayList<>(root.size() - mid);
+        long leftMin = Long.MAX_VALUE, leftMax = 0;
+        long rightMin = Long.MAX_VALUE, rightMax = 0;
+
         for (int i = 0; i < root.size(); i++) {
-            if (i < mid) left.add(root.get(i));
-            else right.add(root.get(i));
+            JsonNode item = root.get(i);
+            long id = item.has("id") ? item.get("id").asLong(batch.minId()) : batch.minId();
+            if (i < mid) {
+                left.add(item);
+                leftMin = Math.min(leftMin, id);
+                leftMax = Math.max(leftMax, id);
+            } else {
+                right.add(item);
+                rightMin = Math.min(rightMin, id);
+                rightMax = Math.max(rightMax, id);
+            }
         }
 
         byte[] leftGz = gzip(MAPPER.writeValueAsBytes(left));
         byte[] rightGz = gzip(MAPPER.writeValueAsBytes(right));
 
-        bufferStore.enqueue(batch.dbName(), batch.env(), batch.tier(), batch.minId(), batch.maxId(), left.size(), leftGz);
-        bufferStore.enqueue(batch.dbName(), batch.env(), batch.tier(), batch.minId(), batch.maxId(), right.size(), rightGz);
-        bufferStore.ack(batch);
+        bufferStore.enqueue(batch.dbName(), batch.env(), batch.tier(), batch.epoch(),
+                leftMin == Long.MAX_VALUE ? batch.minId() : leftMin,
+                leftMax == 0 ? batch.maxId() : leftMax, left.size(), leftGz);
+        bufferStore.enqueue(batch.dbName(), batch.env(), batch.tier(), batch.epoch(),
+                rightMin == Long.MAX_VALUE ? batch.minId() : rightMin,
+                rightMax == 0 ? batch.maxId() : rightMax, right.size(), rightGz);
+
+        // Ack paczki nadrzędnej BEZ przesuwania ackedId (ackedId przesuną dopiero połówki po 200 OK!)
+        bufferStore.ackSplitParent(batch);
         return true;
     }
 
@@ -264,7 +320,8 @@ public class VectorHttpSender implements AutoCloseable {
             if (status == 429) {
                 retryAfterMs = resp.headers().firstValue("Retry-After")
                         .map(s -> {
-                            try { return Long.parseLong(s.trim()) * 1000L; } catch (NumberFormatException e) { return 0L; }
+                            try { return Math.max(0L, Long.parseLong(s.trim()) * 1000L); }
+                            catch (NumberFormatException e) { return 0L; }
                         }).orElse(0L);
             }
             return new SendResult(status, resp.body(), retryAfterMs);
@@ -280,12 +337,10 @@ public class VectorHttpSender implements AutoCloseable {
     }
 
     private EndpointCircuitBreaker selectEndpoint() {
-        // 1. Preferuj grupę primary (HAProxy)
         EndpointCircuitBreaker primary = pickFromList(primaryEndpoints, rrPrimary);
         if (primary != null) {
             return primary;
         }
-        // 2. Jeśli WSZYSTKIE primary mają otwarty Circuit Breaker -> failover na grupę fallback (bezpośrednio do Vectorów)
         return pickFromList(fallbackEndpoints, rrFallback);
     }
 
@@ -303,12 +358,12 @@ public class VectorHttpSender implements AutoCloseable {
         return null;
     }
 
-    private boolean hasAnyAvailableEndpoint() {
+    private boolean hasAnyClosedEndpoint() {
         for (EndpointCircuitBreaker cb : primaryEndpoints) {
-            if (!cb.isOpen()) return true;
+            if (cb.state() == EndpointCircuitBreaker.State.CLOSED) return true;
         }
         for (EndpointCircuitBreaker cb : fallbackEndpoints) {
-            if (!cb.isOpen()) return true;
+            if (cb.state() == EndpointCircuitBreaker.State.CLOSED) return true;
         }
         return false;
     }
@@ -321,12 +376,12 @@ public class VectorHttpSender implements AutoCloseable {
     }
 
     private void sleepInterruptible(long ms) {
-        long deadline = System.currentTimeMillis() + ms;
+        long deadlineNanos = System.nanoTime() + ms * 1_000_000L;
         while (running.get()) {
-            long rem = deadline - System.currentTimeMillis();
-            if (rem <= 0) return;
+            long remMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remMs <= 0) return;
             try {
-                Thread.sleep(Math.min(rem, 250L));
+                Thread.sleep(Math.min(remMs, 250L));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -334,8 +389,13 @@ public class VectorHttpSender implements AutoCloseable {
         }
     }
 
+    private static String truncate(String s, int maxLen) {
+        if (s == null) return "";
+        return s.length() <= maxLen ? s : s.substring(0, maxLen) + "...(truncated)";
+    }
+
     public static byte[] gzip(byte[] raw) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(raw.length / 2);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(64, raw.length / 2));
         try (GZIPOutputStream gzos = new GZIPOutputStream(baos)) {
             gzos.write(raw);
         }
@@ -365,7 +425,7 @@ public class VectorHttpSender implements AutoCloseable {
         if (senderExecutor != null) {
             senderExecutor.shutdown();
             try {
-                if (!senderExecutor.awaitTermination(15, TimeUnit.SECONDS)) {
+                if (!senderExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                     senderExecutor.shutdownNow();
                 }
             } catch (InterruptedException e) {

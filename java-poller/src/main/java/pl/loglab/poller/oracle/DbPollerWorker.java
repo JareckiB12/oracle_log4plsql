@@ -14,7 +14,9 @@ import pl.loglab.poller.buffer.BufferStore;
 import pl.loglab.poller.config.PollerConfig;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -30,14 +32,41 @@ import java.util.zip.GZIPOutputStream;
 
 /**
  * Dedykowany Virtual Thread odpytujący pojedynczą bazę Oracle (PDB).
- * - Własna mini-pula HikariCP z twardymi timeoutami (CONNECT_TIMEOUT, ReadTimeout, queryTimeout),
- * - Kursor bez OFFSET + FETCH FIRST N ROWS ONLY + bufor na opóźnione COMMIT-y,
- * - Strumieniowa serializacja JSON prosto do GZIPOutputStream,
- * - Exponential backoff per baza + natychmiastowa pauza przy ORA-01017 (ochrona przed blokadą konta).
+ *
+ * Wdrożone poprawki z review (Etap 1 + Etap 2):
+ * - przy błędzie AUTH natychmiastowe zamknięcie HikariDataSource (brak logowań housekeepera w tle — pkt 4),
+ * - NUMTODSINTERVAL(?, 'SECOND') + zatrzymanie pętli na pierwszym zbyt młodym wierszu (pkt 5 i 14),
+ * - prawdziwy stan HALTED przy warn_and_halt + logowanie błędów checkSequenceReset (pkt 15),
+ * - czyszczenie gauge poller_db_up przy zamknięciu workera (pkt 8),
+ * - CountingOutputStream mierzący bajty nieskompresowanego JSON przed gzip,
+ * - osobna kategoria błędów BUFFER (nie miesza błędów dysku z błędami Oracle),
+ * - System.nanoTime() w sleepInterruptible, catch (Throwable) chroniący przed cichą śmiercią wątku (pkt 16).
  */
 public class DbPollerWorker implements Runnable, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(DbPollerWorker.class);
     private static final JsonFactory JSON_FACTORY = new JsonFactory();
+
+    private static final String POLL_SQL = "SELECT "
+            + "t.id, "
+            + "TO_CHAR(t.ldate, 'YYYY-MM-DD HH24:MI:SS') AS ldate_iso, "
+            + "t.lhsecs, "
+            + "t.llevel, "
+            + "lv.lcode AS llevel_code, "
+            + "t.lsection, "
+            + "t.ltexte, "
+            + "t.luser, "
+            + "CASE WHEN t.ldate < SYSDATE - NUMTODSINTERVAL(?, 'SECOND') THEN 1 ELSE 0 END AS is_mature "
+            + "FROM LOG4PLSQL.TLOG t "
+            + "LEFT JOIN LOG4PLSQL.TLOGLEVEL lv ON lv.llevel = t.llevel "
+            + "WHERE t.id > ? "
+            + "ORDER BY t.id ASC "
+            + "FETCH FIRST ? ROWS ONLY";
+
+    private static final class BufferWriteException extends IOException {
+        BufferWriteException(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
 
     private final PollerConfig.ResolvedDbConfig db;
     private final PollerConfig.VectorConfig vectorCfg;
@@ -46,6 +75,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
     private final MeterRegistry metrics;
 
     private final AtomicBoolean running = new AtomicBoolean(true);
+    private final AtomicBoolean halted = new AtomicBoolean(false);
     private final AtomicInteger upState = new AtomicInteger(0);
     private final AtomicInteger consecutiveErrors = new AtomicInteger(0);
     private final AtomicLong totalFetched = new AtomicLong(0);
@@ -55,6 +85,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
 
     private final Counter fetchedCounter;
     private final Timer pollTimer;
+    private final Gauge upGauge;
     private volatile HikariDataSource dataSource;
 
     public DbPollerWorker(
@@ -78,8 +109,9 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         this.pollTimer = Timer.builder("poller_db_poll_duration_seconds")
                 .tag("db", db.name())
                 .tag("env", db.env())
+                .tag("tier", db.tier())
                 .register(metrics);
-        Gauge.builder("poller_db_up", upState, AtomicInteger::get)
+        this.upGauge = Gauge.builder("poller_db_up", upState, AtomicInteger::get)
                 .tag("db", db.name())
                 .tag("env", db.env())
                 .tag("tier", db.tier())
@@ -100,104 +132,141 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         hc.setConnectionTimeout(db.connectTimeoutMs());
         hc.setValidationTimeout(Math.min(5000, db.connectTimeoutMs()));
         hc.setConnectionTestQuery("SELECT 1 FROM DUAL");
-        hc.setInitializationFailTimeout(-1); // Pozwól wystartować nawet gdy dana PDB jest chwilowo wyłączona!
+        hc.setInitializationFailTimeout(-1);
         hc.addDataSourceProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(db.connectTimeoutMs()));
         hc.addDataSourceProperty("oracle.jdbc.ReadTimeout", String.valueOf(db.readTimeoutMs()));
         dataSource = new HikariDataSource(hc);
         return dataSource;
     }
 
+    private void closeDataSource() {
+        HikariDataSource ds = dataSource;
+        dataSource = null;
+        if (ds != null && !ds.isClosed()) {
+            try {
+                ds.close();
+            } catch (Exception e) {
+                log.debug("[{}] Błąd podczas zamykania puli HikariCP: {}", db.name(), e.getMessage());
+            }
+        }
+    }
+
     @Override
     public void run() {
-        // Początkowy jitter z konfiguracji
-        if (db.jitterOffsetSec() > 0) {
-            sleepInterruptible(db.jitterOffsetSec() * 1000L);
-        }
-
-        log.info("[{}] Start pollera (interval={}s, jitter={}s, commitLag={}s, env={})",
-                db.name(), db.pollIntervalSec(), db.jitterOffsetSec(), db.commitLagSeconds(), db.env());
-
-        while (running.get()) {
-            long waitMs = db.pollIntervalSec() * 1000L;
-            if (bufferStore.isBackpressured()) {
-                stateLabel.set("BACKPRESSURED");
-                waitMs = 2000L;
-            } else {
-                try {
-                    int fetched = pollOnce();
-                    upState.set(1);
-                    consecutiveErrors.set(0);
-                    lastError.set(null);
-                    stateLabel.set("HEALTHY");
-                    // Jeśli odebraliśmy pełny limit paczki (nadrabianie zaległości), nie czekaj pełnego interwału
-                    if (fetched >= db.maxRowsPerPoll()) {
-                        waitMs = 250L;
-                    }
-                } catch (Exception ex) {
-                    upState.set(0);
-                    int errs = consecutiveErrors.incrementAndGet();
-                    OracleErrorClassifier.Category cat = OracleErrorClassifier.classify(ex);
-                    lastError.set(cat + ": " + conciseMessage(ex));
-                    metrics.counter("poller_db_errors_total",
-                            "db", db.name(),
-                            "env", db.env(),
-                            "category", cat.name().toLowerCase()
-                    ).increment();
-
-                    waitMs = computeBackoffMs(cat, errs);
-                    stateLabel.set(cat == OracleErrorClassifier.Category.AUTH ? "AUTH_PAUSED" : "DEGRADED");
-
-                    if (cat == OracleErrorClassifier.Category.AUTH) {
-                        log.error("[{}] BŁĄD AUTORYZACJI ({}) — pauzuję poller na {}s, aby uniknąć blokady konta! {}",
-                                db.name(), cat, waitMs / 1000, conciseMessage(ex));
-                    } else if (errs == 1 || errs % 5 == 0) {
-                        log.warn("[{}] Błąd odczytu Oracle (próba #{}, {}, ponowienie za {}s): {}",
-                                db.name(), errs, cat, waitMs / 1000, conciseMessage(ex));
-                    }
-                }
+        try {
+            if (db.jitterOffsetSec() > 0) {
+                sleepInterruptible(db.jitterOffsetSec() * 1000L);
             }
 
-            nextPollAt.set(Instant.now().plusMillis(waitMs));
-            sleepInterruptible(waitMs);
-        }
+            log.info("[{}] Start pollera (interval={}s, jitter={}s, commitLag={}s, fetchSize={}, env={})",
+                    db.name(), db.pollIntervalSec(), db.jitterOffsetSec(), db.commitLagSeconds(), db.fetchSize(), db.env());
 
-        close();
-        log.info("[{}] Poller zatrzymany czysto (łącznie pobrano {} zdarzeń).", db.name(), totalFetched.get());
+            while (running.get()) {
+                if (halted.get()) {
+                    upState.set(0);
+                    stateLabel.set("HALTED");
+                    sleepInterruptible(5000L);
+                    continue;
+                }
+
+                long waitMs = db.pollIntervalSec() * 1000L;
+                if (bufferStore.isBackpressured()) {
+                    stateLabel.set("BACKPRESSURED");
+                    waitMs = 2000L;
+                } else {
+                    try {
+                        int fetched = pollOnce();
+                        if (!halted.get()) {
+                            upState.set(1);
+                            consecutiveErrors.set(0);
+                            lastError.set(null);
+                            stateLabel.set("HEALTHY");
+                            if (fetched >= db.maxRowsPerPoll()) {
+                                waitMs = 250L;
+                            }
+                        }
+                    } catch (BufferWriteException bufEx) {
+                        // Błąd lokalnego bufora WAL — nie klasyfikuj go jako błąd Oracle!
+                        int errs = consecutiveErrors.incrementAndGet();
+                        lastError.set("BUFFER: " + conciseMessage(bufEx));
+                        stateLabel.set("BUFFER_ERROR");
+                        metrics.counter("poller_db_errors_total",
+                                "db", db.name(),
+                                "env", db.env(),
+                                "category", "buffer"
+                        ).increment();
+                        waitMs = Math.min(30000L, 2000L * Math.min(errs, 15));
+                        log.error("[{}] Błąd zapisu do lokalnego bufora WAL (ponowienie za {}s): {}",
+                                db.name(), waitMs / 1000, conciseMessage(bufEx));
+                    } catch (Exception ex) {
+                        upState.set(0);
+                        int errs = consecutiveErrors.incrementAndGet();
+                        OracleErrorClassifier.Category cat = OracleErrorClassifier.classify(ex);
+                        lastError.set(cat + ": " + conciseMessage(ex));
+                        metrics.counter("poller_db_errors_total",
+                                "db", db.name(),
+                                "env", db.env(),
+                                "category", cat.name().toLowerCase()
+                        ).increment();
+
+                        waitMs = computeBackoffMs(cat, errs);
+                        stateLabel.set(cat == OracleErrorClassifier.Category.AUTH ? "AUTH_PAUSED" : "DEGRADED");
+
+                        if (cat == OracleErrorClassifier.Category.AUTH) {
+                            // Pkt 4: zamknij HikariCP, aby wątek housekeepera NIE ponawiał logowania i nie zablokował konta!
+                            closeDataSource();
+                            log.error("[{}] BŁĄD AUTORYZACJI ({}) — zamykam pulę HikariCP i pauzuję poller na {}s, aby uniknąć blokady konta! {}",
+                                    db.name(), cat, waitMs / 1000, conciseMessage(ex));
+                        } else if (errs == 1 || errs % 5 == 0) {
+                            log.warn("[{}] Błąd odczytu Oracle (próba #{}, {}, ponowienie za {}s): {}",
+                                    db.name(), errs, cat, waitMs / 1000, conciseMessage(ex));
+                        }
+                    }
+                }
+
+                nextPollAt.set(Instant.now().plusMillis(waitMs));
+                sleepInterruptible(waitMs);
+            }
+        } catch (Throwable fatal) {
+            upState.set(0);
+            stateLabel.set("FATAL_ERROR");
+            lastError.set("FATAL: " + conciseMessage(fatal));
+            log.error("[{}] Krytyczny, nieobsłużony błąd w workerze Oracle", db.name(), fatal);
+        } finally {
+            closeDataSource();
+            log.info("[{}] Poller zatrzymany czysto (łącznie pobrano {} zdarzeń).", db.name(), totalFetched.get());
+        }
     }
 
     private int pollOnce() throws Exception {
         Timer.Sample sample = Timer.start(metrics);
         try {
             HikariDataSource ds = ensureDataSource();
+            long epoch = bufferStore.getEpoch(db.name());
             long lastFetchedId = bufferStore.getFetchedId(db.name());
 
-            String sql = "SELECT "
-                    + "t.id, "
-                    + "TO_CHAR(t.ldate, 'YYYY-MM-DD HH24:MI:SS') AS ldate_iso, "
-                    + "t.lhsecs, "
-                    + "t.llevel, "
-                    + "lv.lcode AS llevel_code, "
-                    + "t.lsection, "
-                    + "t.ltexte, "
-                    + "t.luser "
-                    + "FROM LOG4PLSQL.TLOG t "
-                    + "LEFT JOIN LOG4PLSQL.TLOGLEVEL lv ON lv.llevel = t.llevel "
-                    + "WHERE t.id > ? "
-                    + "  AND t.ldate < SYSDATE - INTERVAL '" + db.commitLagSeconds() + "' SECOND "
-                    + "ORDER BY t.id ASC "
-                    + "FETCH FIRST ? ROWS ONLY";
-
             int totalRowsInCycle = 0;
+            boolean stoppedOnYoungRow = false;
+
             try (Connection conn = ds.getConnection();
-                 PreparedStatement ps = conn.prepareStatement(sql)) {
+                 PreparedStatement ps = conn.prepareStatement(POLL_SQL)) {
                 ps.setFetchSize(db.fetchSize());
                 ps.setQueryTimeout(db.queryTimeoutSec());
-                ps.setLong(1, lastFetchedId);
-                ps.setInt(2, db.maxRowsPerPoll());
+                ps.setInt(1, db.commitLagSeconds());
+                ps.setLong(2, lastFetchedId);
+                ps.setInt(3, db.maxRowsPerPoll());
 
                 try (ResultSet rs = ps.executeQuery()) {
                     BatchBuilder batch = new BatchBuilder();
                     while (rs.next()) {
+                        // Pkt 5: zatrzymaj kursor na pierwszym wierszu młodszym niż commitLagSeconds
+                        // (nie przesuwaj fetchedId ponad wiersz niespełniający warunku lag!)
+                        int isMature = rs.getInt(9);
+                        if (isMature == 0) {
+                            stoppedOnYoungRow = true;
+                            break;
+                        }
+
                         long id = rs.getLong(1);
                         String ldateIso = rs.getString(2);
                         long lhsecs = rs.getLong(3);
@@ -210,18 +279,19 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
                         batch.addRow(id, ldateIso, lhsecs, llevel, llevelCode, lsection, ltexte, luser);
                         totalRowsInCycle++;
 
-                        if (batch.count >= vectorCfg.maxBatchEvents || batch.approxBytes() >= vectorCfg.maxBatchBytes) {
-                            flushBatch(batch);
+                        if (batch.count >= vectorCfg.maxBatchEvents
+                                || batch.uncompressedBytes() >= vectorCfg.maxBatchBytes) {
+                            flushBatch(batch, epoch);
                             batch = new BatchBuilder();
                         }
                     }
                     if (batch.count > 0) {
-                        flushBatch(batch);
+                        flushBatch(batch, epoch);
                     }
                 }
 
-                // Jeśli brak nowych wierszy, a lastFetchedId > 0 — sprawdź ewentualny TRUNCATE / reset sekwencji
-                if (totalRowsInCycle == 0 && lastFetchedId > 0) {
+                // Sprawdź ewentualny TRUNCATE / reset sekwencji tylko gdy brak jakichkolwiek wierszy > lastFetchedId
+                if (totalRowsInCycle == 0 && !stoppedOnYoungRow && lastFetchedId > 0) {
                     checkSequenceReset(conn, lastFetchedId);
                 }
             }
@@ -238,24 +308,37 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
                 if (rs.next()) {
                     long maxId = rs.getLong(1);
                     if (maxId > 0 && maxId < lastFetchedId) {
+                        metrics.counter("poller_sequence_resets_total", "db", db.name(), "env", db.env()).increment();
                         log.warn("[{}] Wykryto reset sekwencji / TRUNCATE w TLOG (MAX(ID)={} < fetchedId={}). Polityka: {}",
                                 db.name(), maxId, lastFetchedId, db.onSequenceReset());
                         if ("warn_and_reset".equalsIgnoreCase(db.onSequenceReset())) {
                             bufferStore.resetCheckpoint(db.name(), 0L);
+                            log.warn("[{}] Zresetowano checkpoint do 0 (nowa epoka={})", db.name(), bufferStore.getEpoch(db.name()));
+                        } else {
+                            // Pkt 15: warn_and_halt naprawdę zatrzymuje poller tej bazy w stanie HALTED!
+                            halted.set(true);
+                            upState.set(0);
+                            stateLabel.set("HALTED");
+                            lastError.set("HALTED: sequence reset detected (MAX(ID)=" + maxId + " < fetchedId=" + lastFetchedId + ")");
+                            closeDataSource();
                         }
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // Nie przerywaj normalnego cyklu przez dodatkową diagnostykę
+        } catch (Exception ex) {
+            log.warn("[{}] Nie udało się sprawdzić MAX(ID) w checkSequenceReset: {}", db.name(), conciseMessage(ex));
         }
     }
 
-    private void flushBatch(BatchBuilder batch) throws IOException {
-        byte[] gz = batch.finishGzip();
-        bufferStore.enqueue(db.name(), db.env(), db.tier(), batch.minId, batch.maxId, batch.count, gz);
-        fetchedCounter.increment(batch.count);
-        totalFetched.addAndGet(batch.count);
+    private void flushBatch(BatchBuilder batch, long epoch) throws BufferWriteException {
+        try {
+            byte[] gz = batch.finishGzip();
+            bufferStore.enqueue(db.name(), db.env(), db.tier(), epoch, batch.minId, batch.maxId, batch.count, gz);
+            fetchedCounter.increment(batch.count);
+            totalFetched.addAndGet(batch.count);
+        } catch (IOException ioEx) {
+            throw new BufferWriteException(ioEx);
+        }
     }
 
     private long computeBackoffMs(OracleErrorClassifier.Category cat, int attempts) {
@@ -272,14 +355,14 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
     }
 
     private void sleepInterruptible(long millis) {
-        long deadline = System.currentTimeMillis() + millis;
+        long deadlineNanos = System.nanoTime() + millis * 1_000_000L;
         while (running.get()) {
-            long rem = deadline - System.currentTimeMillis();
-            if (rem <= 0) {
+            long remMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remMs <= 0) {
                 return;
             }
             try {
-                Thread.sleep(Math.min(rem, 500L));
+                Thread.sleep(Math.min(remMs, 500L));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -307,6 +390,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         m.put("tier", db.tier());
         m.put("state", stateLabel.get());
         m.put("up", upState.get() == 1);
+        m.put("epoch", bufferStore.getEpoch(db.name()));
         m.put("fetched_id", bufferStore.getFetchedId(db.name()));
         m.put("acked_id", bufferStore.getAckedId(db.name()));
         m.put("total_fetched", totalFetched.get());
@@ -319,14 +403,39 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
     @Override
     public void close() {
         running.set(false);
-        if (dataSource != null && !dataSource.isClosed()) {
-            dataSource.close();
+        closeDataSource();
+        // Pkt 8: usuń gauge z Micrometer, aby po reloadzie/usunięciu bazy nie zostawały martwe serie
+        metrics.remove(upGauge);
+    }
+
+    private static final class CountingOutputStream extends FilterOutputStream {
+        private long count = 0;
+
+        CountingOutputStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            out.write(b);
+            count++;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            out.write(b, off, len);
+            count += len;
+        }
+
+        long bytesWritten() {
+            return count;
         }
     }
 
     private final class BatchBuilder {
         private final ByteArrayOutputStream baos = new ByteArrayOutputStream(16 * 1024);
         private final GZIPOutputStream gzos;
+        private final CountingOutputStream counting;
         private final JsonGenerator gen;
         private int count = 0;
         private long minId = Long.MAX_VALUE;
@@ -334,7 +443,8 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
 
         BatchBuilder() throws IOException {
             this.gzos = new GZIPOutputStream(baos);
-            this.gen = JSON_FACTORY.createGenerator(gzos);
+            this.counting = new CountingOutputStream(gzos);
+            this.gen = JSON_FACTORY.createGenerator(counting);
             this.gen.writeStartArray();
         }
 
@@ -365,8 +475,9 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
             if (id > maxId) maxId = id;
         }
 
-        int approxBytes() {
-            return baos.size();
+        long uncompressedBytes() throws IOException {
+            gen.flush();
+            return counting.bytesWritten();
         }
 
         byte[] finishGzip() throws IOException {

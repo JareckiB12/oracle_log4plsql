@@ -30,7 +30,7 @@ buffer:
   ramQueueCapacity: 512
 
 defaults:
-  fetchSize: 5000
+  fetchSize: 1000
   maxRowsPerPoll: 50000
   commitLagSeconds: 2
   connectTimeoutMs: 5000

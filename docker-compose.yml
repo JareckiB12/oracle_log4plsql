@@ -254,6 +254,7 @@ services:
     image: oracle-log4plsql-java-poller:latest
     container_name: loglab-java-poller
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       oracle:
         condition: service_healthy

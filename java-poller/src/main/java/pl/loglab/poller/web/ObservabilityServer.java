@@ -51,6 +51,7 @@ public class ObservabilityServer implements AutoCloseable {
             body.put("buffer", Map.of(
                     "queued_batches", bufferStore.getQueuedBatchCount(),
                     "queued_events", bufferStore.getQueuedEventCount(),
+                    "ram_cached_payloads", bufferStore.getRamCachedPayloadCount(),
                     "disk_bytes", bufferStore.getDiskBytes(),
                     "backpressured", bufferStore.isBackpressured(),
                     "dlq_batches", bufferStore.getDlqBatchCount()

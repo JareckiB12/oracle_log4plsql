@@ -9,6 +9,7 @@ public interface BufferStore extends AutoCloseable {
             String dbName,
             String env,
             String tier,
+            long epoch,
             long minId,
             long maxId,
             int eventCount,
@@ -19,13 +20,23 @@ public interface BufferStore extends AutoCloseable {
 
     void requeue(QueuedBatch batch);
 
+    byte[] loadPayload(QueuedBatch batch) throws IOException;
+
     void ack(QueuedBatch batch) throws IOException;
+
+    /**
+     * Potwierdza usunięcie paczki nadrzędnej po podziale 413 BEZ przesuwania ackedId
+     * (ackedId przesuną dopiero jej połówki po udanym HTTP 200 OK).
+     */
+    void ackSplitParent(QueuedBatch batch) throws IOException;
 
     void moveToDlq(QueuedBatch batch, String reason) throws IOException;
 
     long getFetchedId(String dbName);
 
     long getAckedId(String dbName);
+
+    long getEpoch(String dbName);
 
     void resetCheckpoint(String dbName, long newId) throws IOException;
 
@@ -36,6 +47,8 @@ public interface BufferStore extends AutoCloseable {
     int getQueuedBatchCount();
 
     long getQueuedEventCount();
+
+    int getRamCachedPayloadCount();
 
     long getDlqBatchCount();
 

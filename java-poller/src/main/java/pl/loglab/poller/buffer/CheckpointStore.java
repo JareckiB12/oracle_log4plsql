@@ -1,6 +1,7 @@
 package pl.loglab.poller.buffer;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 
@@ -16,11 +17,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Atomowy plik checkpointów przechowujący dwa kursory dla każdej bazy:
- * - fetchedId: ostatnie ID zapisane do bufora WAL
- * - ackedId:   ostatnie ID potwierdzone HTTP 200 OK przez Vectora
+ * Atomowy plik checkpointów (z ReentrantLock bez pinningu Virtual Threads).
+ * Przechowuje:
+ * - trwały, monotoniczny licznik nextBatchId (ochrona przed ponownym użyciem batchId po restarcie),
+ * - per-DB: fetchedId, ackedId oraz epoch (ochrona przed cofnięciem resetCheckpoint przez stare acki).
  */
 public class CheckpointStore {
     private static final ObjectMapper MAPPER = new ObjectMapper()
@@ -29,19 +32,28 @@ public class CheckpointStore {
     public static class DbCheckpoint {
         public long fetchedId;
         public long ackedId;
+        public long epoch;
         public String updatedAt;
 
         public DbCheckpoint() {}
 
-        public DbCheckpoint(long fetchedId, long ackedId, String updatedAt) {
+        public DbCheckpoint(long fetchedId, long ackedId, long epoch, String updatedAt) {
             this.fetchedId = fetchedId;
             this.ackedId = ackedId;
+            this.epoch = epoch;
             this.updatedAt = updatedAt;
         }
     }
 
+    public static class StateFile {
+        public long nextBatchId = 1;
+        public Map<String, DbCheckpoint> databases = new HashMap<>();
+    }
+
     private final Path filePath;
+    private final ReentrantLock lock = new ReentrantLock();
     private final ConcurrentHashMap<String, DbCheckpoint> checkpoints = new ConcurrentHashMap<>();
+    private volatile long persistedNextBatchId = 1L;
 
     public CheckpointStore(Path filePath) throws IOException {
         this.filePath = filePath;
@@ -57,10 +69,24 @@ public class CheckpointStore {
         if (bytes.length == 0) {
             return;
         }
-        Map<String, DbCheckpoint> loaded = MAPPER.readValue(bytes, new TypeReference<>() {});
-        if (loaded != null) {
-            checkpoints.putAll(loaded);
+        JsonNode root = MAPPER.readTree(bytes);
+        if (root.has("databases") && root.get("databases").isObject()) {
+            StateFile state = MAPPER.treeToValue(root, StateFile.class);
+            persistedNextBatchId = Math.max(1L, state.nextBatchId);
+            if (state.databases != null) {
+                checkpoints.putAll(state.databases);
+            }
+        } else if (root.isObject()) {
+            // Kompatybilność wsteczna ze starym płaskim formatem checkpoints.json
+            Map<String, DbCheckpoint> legacy = MAPPER.convertValue(root, new TypeReference<>() {});
+            if (legacy != null) {
+                checkpoints.putAll(legacy);
+            }
         }
+    }
+
+    public long getPersistedNextBatchId() {
+        return persistedNextBatchId;
     }
 
     public long getFetchedId(String dbName) {
@@ -73,40 +99,82 @@ public class CheckpointStore {
         return cp != null ? cp.ackedId : 0L;
     }
 
-    public synchronized void updateFetchedId(String dbName, long maxId) throws IOException {
-        DbCheckpoint cp = checkpoints.computeIfAbsent(dbName, k -> new DbCheckpoint(0, 0, Instant.now().toString()));
-        if (maxId > cp.fetchedId) {
-            cp.fetchedId = maxId;
-            cp.updatedAt = Instant.now().toString();
-            persistAtomic();
-        }
+    public long getEpoch(String dbName) {
+        DbCheckpoint cp = checkpoints.get(dbName);
+        return cp != null ? cp.epoch : 0L;
     }
 
-    public synchronized void updateAckedId(String dbName, long maxId) throws IOException {
-        DbCheckpoint cp = checkpoints.computeIfAbsent(dbName, k -> new DbCheckpoint(0, 0, Instant.now().toString()));
-        if (maxId > cp.ackedId) {
-            cp.ackedId = maxId;
-            if (cp.fetchedId < cp.ackedId) {
-                cp.fetchedId = cp.ackedId;
+    public void updateFetchedIdAndBatchCounter(String dbName, long epoch, long maxId, long nextBatchId) throws IOException {
+        lock.lock();
+        try {
+            boolean dirty = false;
+            if (nextBatchId > persistedNextBatchId) {
+                persistedNextBatchId = nextBatchId;
+                dirty = true;
             }
-            cp.updatedAt = Instant.now().toString();
-            persistAtomic();
+            DbCheckpoint cp = checkpoints.computeIfAbsent(dbName,
+                    k -> new DbCheckpoint(0, 0, epoch, Instant.now().toString()));
+            if (epoch == cp.epoch && maxId > cp.fetchedId) {
+                cp.fetchedId = maxId;
+                cp.updatedAt = Instant.now().toString();
+                dirty = true;
+            }
+            if (dirty) {
+                persistAtomic();
+            }
+        } finally {
+            lock.unlock();
         }
     }
 
-    public synchronized void reset(String dbName, long newId) throws IOException {
-        checkpoints.put(dbName, new DbCheckpoint(newId, newId, Instant.now().toString()));
-        persistAtomic();
+    public void updateAckedId(String dbName, long epoch, long maxId) throws IOException {
+        lock.lock();
+        try {
+            DbCheckpoint cp = checkpoints.computeIfAbsent(dbName,
+                    k -> new DbCheckpoint(0, 0, epoch, Instant.now().toString()));
+            // Ignoruj spóźnione acki ze starej epoki po resetCheckpoint (pkt 3!)
+            if (epoch != cp.epoch) {
+                return;
+            }
+            if (maxId > cp.ackedId) {
+                cp.ackedId = maxId;
+                cp.updatedAt = Instant.now().toString();
+                persistAtomic();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void reset(String dbName, long newId) throws IOException {
+        lock.lock();
+        try {
+            DbCheckpoint prev = checkpoints.get(dbName);
+            long nextEpoch = prev != null ? prev.epoch + 1 : 1L;
+            checkpoints.put(dbName, new DbCheckpoint(newId, newId, nextEpoch, Instant.now().toString()));
+            persistAtomic();
+        } finally {
+            lock.unlock();
+        }
     }
 
     public Map<String, DbCheckpoint> snapshot() {
-        Map<String, DbCheckpoint> copy = new HashMap<>();
-        checkpoints.forEach((k, v) -> copy.put(k, new DbCheckpoint(v.fetchedId, v.ackedId, v.updatedAt)));
-        return Collections.unmodifiableMap(copy);
+        lock.lock();
+        try {
+            Map<String, DbCheckpoint> copy = new HashMap<>();
+            checkpoints.forEach((k, v) -> copy.put(k, new DbCheckpoint(v.fetchedId, v.ackedId, v.epoch, v.updatedAt)));
+            return Collections.unmodifiableMap(copy);
+        } finally {
+            lock.unlock();
+        }
     }
 
     private void persistAtomic() throws IOException {
-        byte[] data = MAPPER.writeValueAsBytes(checkpoints);
+        StateFile state = new StateFile();
+        state.nextBatchId = persistedNextBatchId;
+        state.databases = new HashMap<>(checkpoints);
+        byte[] data = MAPPER.writeValueAsBytes(state);
+
         Path tmp = filePath.resolveSibling(filePath.getFileName() + ".tmp");
         try (FileChannel ch = FileChannel.open(tmp,
                 StandardOpenOption.CREATE,

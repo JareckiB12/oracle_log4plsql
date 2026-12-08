@@ -40,7 +40,7 @@ public class PollerConfig {
     }
 
     public static class DbDefaults {
-        public int fetchSize = 5000;
+        public int fetchSize = 1000;
         public int maxRowsPerPoll = 50000;
         public int commitLagSeconds = 2;
         public int connectTimeoutMs = 5000;
@@ -113,6 +113,21 @@ public class PollerConfig {
                     + "(RETRY_COUNT=0)"
                     + "(ADDRESS=(PROTOCOL=TCP)(HOST=" + host + ")(PORT=" + port + "))"
                     + "(CONNECT_DATA=(SERVICE_NAME=" + serviceName + ")))";
+        }
+
+        @Override
+        public String toString() {
+            return "ResolvedDbConfig[name=" + name
+                    + ", tier=" + tier
+                    + ", env=" + env
+                    + ", host=" + host
+                    + ", port=" + port
+                    + ", serviceName=" + serviceName
+                    + ", pollIntervalSec=" + pollIntervalSec
+                    + ", jitterOffsetSec=" + jitterOffsetSec
+                    + ", username=" + username
+                    + ", password=***"
+                    + ", onSequenceReset=" + onSequenceReset + "]";
         }
     }
 }
