@@ -240,6 +240,107 @@ Jeśli zresetujesz stan Logstasha (`docker compose exec logstash rm -f /usr/shar
 
 ---
 
+## Wydajność i strojenie produkcyjne (Logstash vs `log4plsql`)
+
+### Szacowana przepustowość jednej instancji Logstasha
+
+Gdy Logstash pełni wyłącznie rolę lekkiego ekstraktora JDBC (a całe parsowanie i normalizację wykonuje Vector), realna wydajność jednej instancji wynosi:
+
+| Konfiguracja | Przewidywane EPS (wpisów/s) | Komentarz |
+|---|---|---|
+| **Domyślna z labu** (512 MB heap, `jdbc_paging_enabled => true`, `jdbc_page_size => 1000`, `batch.size => 250`, polling co 5 s) | **~1 500 – 4 000 EPS** | W zupełności wystarcza do testów i typowych systemów PL/SQL; stronicowanie `OFFSET` staje się hamulcem przy dużych spiętrzeniach. |
+| **Dostrojona produkcyjnie** (2–4 GB heap, 2–4 vCPU, kursor bez `OFFSET`, `fetch_size => 5000`, `batch.size => 1000–2000`, `http_compression => true`) | **~8 000 – 20 000+ EPS** | Ograniczeniem przestaje być Logstash, a staje się I/O w Oracle, serializacja JSON i wydajność downstreamu. |
+
+### Główne wąskie gardła i ryzyka
+
+1. **Zapis do tabeli `TLOG` w Oracle (`log file sync`)**: oryginalny `log4plsql` przy każdym wpisie `PLOG.*` wykonuje `PRAGMA AUTONOMOUS_TRANSACTION` + `COMMIT`. W praktyce na klasycznej bazie Oracle to sama tabela `TLOG` zwykle wysyca się wcześniej (kilkaset – kilka tys. EPS), zanim nasyci się jedna dobrze skonfigurowana instancja Logstasha.
+2. **Jednowątkowość `logstash-input-jdbc`**: pojedynczy input JDBC wykonuje zapytania sekwencyjnie (kolejny cykl rusza dopiero po zakończeniu poprzedniego). Skalowanie ponad ~15–20k EPS wymaga podziału na kilka równoległych pipeline'ów (np. po `MOD(ID, N)` lub partycjach `TLOG`).
+3. **Opóźnione `COMMIT`-y w Oracle przy wysokim EPS**: przy wielu równoległych sesjach sesja B może zatwierdzić `ID = 1002` minimalnie wcześniej niż sesja A zatwierdzi `ID = 1001`. Jeśli Logstash trafi dokładnie w to okno, przesunie `:sql_last_value` na `1002` i pominie `1001`. Mitigacja produkcyjna: warunek bufora czasowego `AND t.ldate < SYSDATE - INTERVAL '2' SECOND` lub okresowy re-scan z lekkim cofnięciem `ID` (deterministyczne `_id = tlog-<ID>` w Vectorze zapobiega duplikatom w OpenSearch).
+
+### Kluczowe parametry strojenia pod wysoki wolumen
+
+#### 1. Kursor bez `OFFSET` (`jdbc_paging_enabled => false` + `jdbc_fetch_size`)
+* Przy `jdbc_paging_enabled => true` (`jdbc_page_size => 1000`) i nagłym przyroście np. 20 000 wierszy Logstash wysyła **20 osobnych zapytań** z rosnącym `OFFSET`/`ROWNUM` (zapytanie 20. skanuje i odrzuca 19 000 wpisów indeksu — koszt `O(N²)`).
+* Ustawienie `jdbc_paging_enabled => false` oraz `jdbc_fetch_size => 5000` powoduje wysłanie **jednego** zapytania: Oracle otwiera pojedynczy kursor (`INDEX RANGE SCAN` po `PK_TLOG`) i strumieniuje wyniki w paczkach sieciowych po 5 000 wierszy — każdy rekord jest czytany **raz** (`O(N)`).
+
+#### 2. `FETCH FIRST N ROWS ONLY` (keyset pagination / bezpieczny limit cyklu)
+* Wyłączenie stronicowania JDBC bez żadnego limitu grozi tym, że po dłuższej przerwie (np. 2 mln zaległych wierszy) jeden cykl ciągnąłby całość w jednym zapytaniu i zaktualizował `:sql_last_value` dopiero na samym końcu.
+* Dodanie klauzuli Oracle **`FETCH FIRST 50000 ROWS ONLY`** (od Oracle 12c+) ogranicza cykl do 50 000 wierszy pobieranych jednym kursorem bez `OFFSET`, natychmiast zapisuje nowe `:sql_last_value` i w kolejnym cyklu startuje od nowego `ID` (wzorzec *keyset pagination*).
+
+#### 3. Kompresja HTTP i pula połączeń (`http_compression => true`, `pool_max`)
+* Paczki `json_batch` z powtarzalnymi nazwami pól JSON kompresują się gzipem **5×–10×**.
+* Włączenie `http_compression => true` w output `http` Logstasha wysyła nagłówek `Content-Encoding: gzip`, który źródło `http_server` w Vectorze rozpakowuje automatycznie bez zmian konfiguracji.
+* Przy >5 000 EPS warto również zwiększyć `pipeline.batch.size` (np. `1000`–`2000`) i `pipeline.workers` w `logstash/config/pipelines.yml` oraz `pool_max => 50` w output `http`.
+
+#### Przykładowy wariant wysokowydajny (`logstash/pipeline/oracle_log4plsql.conf`)
+```ruby
+input {
+  jdbc {
+    ...
+    # Pojedynczy kursor zamiast stronicowania OFFSET
+    jdbc_paging_enabled => false
+    jdbc_fetch_size => 5000
+
+    statement => "
+      SELECT
+        t.id,
+        TO_CHAR(t.ldate, 'YYYY-MM-DD HH24:MI:SS') AS ldate_iso,
+        t.lhsecs,
+        t.llevel,
+        lv.lcode AS llevel_code,
+        t.lsection,
+        t.ltexte,
+        t.luser
+      FROM LOG4PLSQL.TLOG t
+      LEFT JOIN LOG4PLSQL.TLOGLEVEL lv ON lv.llevel = t.llevel
+      WHERE t.id > :sql_last_value
+      ORDER BY t.id ASC
+      FETCH FIRST 50000 ROWS ONLY
+    "
+  }
+}
+
+output {
+  http {
+    url => "${VECTOR_URL}"
+    http_method => "post"
+    format => "json_batch"
+    content_type => "application/json"
+    http_compression => true
+    pool_max => 50
+    automatic_retries => 5
+    retry_non_idempotent => true
+  }
+}
+```
+
+### Skalowanie dla dużej floty baz Oracle (np. ~170 baz o różnym EPS)
+
+Przy kilkudziesięciu lub kilkuset bazach Oracle należy unikać dwóch skrajności:
+* **1 instancja Logstasha na całą flotę** — ogromny narzut wątków i GC w jednej JVM, brak izolacji awarii, a restart konfiguracji jednej bazy przerywa odczyt pozostałych.
+* **1 instancja Logstasha per baza (1:1)** — narzut samej JVM (~512 MB–1 GB RAM/instancja) oznacza >100 GB RAM nawet dla baz generujących śladowy ruch.
+
+#### Rekomendowany podział warstwowy (Tiering wg EPS i SLA)
+
+Przykładowa architektura dla ~170 baz Oracle sprowadza się do **~12–20 instancji Logstasha** (~25–40 GB RAM łącznie) kierujących ruch na **2–3 instancje Vectora za load balancerem (HA)**:
+
+| Tier | Profil baz | Baz / instancję Logstasha | Konfiguracja |
+|---|---|---|---|
+| **Tier 1 — Heavy / Krytyczne** | Top ~5–15 baz (>500 EPS lub krytyczne SLA) | **1–3 bazy** (największe 1:1) | Osobny `pipeline.id` per baza, polling co **2–5 s**, `jdbc_paging_enabled => false` + `FETCH FIRST 50000`, 2–4 GB heap. Pełna izolacja efektu *noisy neighbor*. |
+| **Tier 2 — Średni ruch** | ~30–50 baz (20–500 EPS) | **5–10 baz** | 1–2 wspólne pipeline'y (lub osobny `pipeline.id` przy ≤10 bazach), polling co **5–10 s**, 2–4 GB heap. |
+| **Tier 3 — Long tail (niski ruch)** | ~110–130 baz (<20 EPS) | **20–30 baz** | **1 wspólny pipeline z wieloma blokami `input { jdbc { ... } }`** (jedna pula `pipeline.workers: 2–4`, niskie zużycie RAM), polling co **15–30 s**, 1–2 GB heap. |
+
+#### Krytyczne zasady wdrożeniowe dla wielu baz
+
+1. **Unikalny `_id` w OpenSearch (unikanie kolizji między bazami)**: każda baza ma własną sekwencję `SQ_STLOG` od `1`. Logstash musi dodawać jednoznaczny identyfikator bazy (`source_db`), a Vector powinien budować `doc_id = .oracle.source_db + "-tlog-" + to_string(tlog_id)`.
+2. **Osobny plik stanu `last_run_metadata_path` per baza**: np. `/state/last_run_<DB_NAME>.yml` na trwałym wolumenie/PVC — nigdy współdzielony między bazami.
+3. **Jitter w harmonogramie (`schedule`)**: rozłożenie startów pollingu w różnych sekundach (np. baza 1: `0,15,30,45 * * * * *`, baza 2: `1,16,31,46 * * * * *`), aby 30 baz nie odpytywało jednocześnie w tej samej sekundzie (*thundering herd*).
+4. **Krótkie timeouty JDBC**: przy dużej flocie zawsze część baz ma okna serwisowe — ustaw `oracle.net.CONNECT_TIMEOUT=5000`, `oracle.jdbc.ReadTimeout=15000` oraz `jdbc_validate_connection => true`, aby niedostępna baza nie blokowała wątków.
+5. **Konfiguracja jako kod (GitOps)**: centralny inwentarz baz (`databases.yaml`: nazwa, JDBC URL, tier, shard, interwał, referencja do sekretu) + automatyczne generowanie plików `.conf` (Jinja2 / Helm / Ansible), dzięki czemu przeniesienie bazy między Tierami to zmiana jednej linii.
+6. **Opcjonalna ewolucja warstwy ekstraktora**: jeśli utrzymanie ~15 JVM-ów Logstasha okaże się zbyt ciężkie zasobowo, samą warstwę przed Vectorem można zastąpić jednym lekkim pollerem (np. Go z goroutines lub Python `oracledb` async, ~200–300 MB RAM dla wszystkich ~170 baz) wysyłającym ten sam format `json_batch` na endpoint HTTP Vectora — bez zmian w Vectorze i OpenSearch.
+
+---
+
 ## Rozwiązywanie problemów (Troubleshooting)
 
 * **Logstash nie może połączyć się z Oracle**: sprawdź `docker compose logs logstash` oraz status Oracle `docker compose ps`. Jeśli zmieniłeś hasła w `.env` po utworzeniu wolumenu `oracle-data`, wykonaj `./stop.sh --clean && ./start.sh`.
