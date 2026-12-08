@@ -39,7 +39,7 @@ services:
       - loglab-net
 
   opensearch:
-    image: opensearchproject/opensearch:2.19.1
+    image: opensearchproject/opensearch:3.10.1
     container_name: loglab-opensearch
     environment:
       cluster.name: loglab-cluster
@@ -67,7 +67,7 @@ services:
       - loglab-net
 
   opensearch-dashboards:
-    image: opensearchproject/opensearch-dashboards:2.19.1
+    image: opensearchproject/opensearch-dashboards:3.10.0
     container_name: loglab-dashboards
     depends_on:
       opensearch:
@@ -87,7 +87,7 @@ services:
       - loglab-net
 
   vector:
-    image: timberio/vector:0.45.0-alpine
+    image: timberio/vector:0.63.0-alpine
     container_name: loglab-vector
     restart: unless-stopped
     depends_on:
@@ -95,13 +95,13 @@ services:
         condition: service_healthy
     command: ["--config", "/etc/vector/vector.yaml"]
     ports:
-      - "${VECTOR_HTTP_PORT:-8686}:8686"
-      - "${VECTOR_API_PORT:-8687}:8687"
+      - "${VECTOR_HTTP_PORT:-8080}:8080"
+      - "${VECTOR_API_PORT:-8686}:8686"
     volumes:
       - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
       - ./output:/var/log/vector-output
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8687/health | grep -q '\"ok\":true'"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8686/health | grep -q '\"ok\":true'"]
       interval: 5s
       timeout: 3s
       retries: 15
@@ -125,7 +125,7 @@ services:
       ORACLE_RO_USER: "LOGSTASH_RO"
       ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
       JDBC_POLL_SCHEDULE: ${JDBC_POLL_SCHEDULE:-*/5 * * * * *}
-      VECTOR_URL: "http://vector:8686/oracle/log4plsql"
+      VECTOR_URL: "http://vector:8080/oracle/log4plsql"
     ports:
       - "${LOGSTASH_API_PORT:-9600}:9600"
     volumes:

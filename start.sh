@@ -37,10 +37,12 @@ if [ ! -f .env ]; then
   cp .env.example .env
 fi
 
-# Wczytanie portów do komunikatów końcowych
+# Wczytanie zmiennych bez rozwijania masek plików (np. '*' w JDBC_POLL_SCHEDULE)
 set -a
+set -f
 # shellcheck disable=SC1091
 source .env
+set +f
 set +a
 
 mkdir -p output
@@ -102,7 +104,7 @@ cat <<EOF
 ===============================================================================
   OpenSearch Dashboards : http://localhost:${DASHBOARDS_PORT:-5601}/app/discover
   OpenSearch API        : http://localhost:${OPENSEARCH_PORT:-9200}
-  Vector API (tap/top)  : http://localhost:${VECTOR_API_PORT:-8687}/health
+  Vector API (tap/top)  : http://localhost:${VECTOR_API_PORT:-8686}/health
   Logstash Monitoring   : http://localhost:${LOGSTASH_API_PORT:-9600}/_node/stats/pipelines
   Oracle DB (FREEPDB1)  : localhost:${ORACLE_PORT:-1521}/FREEPDB1
 

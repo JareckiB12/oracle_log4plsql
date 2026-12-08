@@ -4,12 +4,12 @@
 
 api:
   enabled: true
-  address: "0.0.0.0:8687"
+  address: "0.0.0.0:8686"
 
 sources:
   logstash_http:
     type: http_server
-    address: "0.0.0.0:8686"
+    address: "0.0.0.0:8080"
     path: "/oracle/log4plsql"
     decoding:
       codec: json
@@ -67,7 +67,7 @@ transforms:
         to_string(ms_num)
       }
 
-      ldate_str = string(.ldate_iso) ?? ""
+      ldate_str = replace(strip_whitespace(string(.ldate_iso) ?? ""), " ", "T")
       ts_candidate = ldate_str + "." + ms_str + "Z"
       parsed_ts, ts_err = parse_timestamp(ts_candidate, format: "%+")
       event_ts = if ts_err == null { parsed_ts } else { now() }
@@ -144,13 +144,13 @@ transforms:
             }
           }
           if length(kv_tokens) > 0 {
-            kv_joined = join!(kv_tokens, " ")
+            kv_joined = join(kv_tokens, " ")
             kv_obj, kv_err = parse_key_value(kv_joined, key_value_delimiter: "=", field_delimiter: " ")
             if kv_err == null && is_object(kv_obj) {
               parse_format = "key_value"
               parsed_fields = kv_obj
               if length(prefix_tokens) > 0 {
-                summary_message = replace(join!(prefix_tokens, " "), r':$', "")
+                summary_message = replace(join(prefix_tokens, " "), r':$', "")
               }
             }
           }
@@ -243,7 +243,7 @@ sinks:
       - parse_log4plsql
     endpoints:
       - "http://opensearch:9200"
-    api_version: v7
+    api_version: v8
     mode: bulk
     id_key: doc_id
     bulk:
@@ -285,7 +285,7 @@ tests:
         type: log
         log_fields:
           id: 101
-          ldate_iso: "2026-12-08T19:15:30"
+          ldate_iso: "2026-12-08 19:15:30"
           lhsecs: 45
           llevel: 50
           llevel_code: "INFO"
@@ -298,6 +298,7 @@ tests:
           - type: vrl
             source: |
               assert_eq!(.doc_id, "tlog-101")
+              assert_eq!(to_string!(."@timestamp"), "2026-12-08T19:15:30.450Z")
               assert_eq!(.log.level, "INFO")
               assert_eq!(.parse_format, "key_value")
               assert_eq!(.app.domain, "ERP")

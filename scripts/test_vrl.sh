@@ -7,5 +7,5 @@ cd "$SCRIPT_DIR/.."
 echo "[test-vrl] Uruchamianie testów jednostkowych VRL w kontenerze Vector..."
 docker run --rm \
   -v "$PWD/vector/vector.yaml:/etc/vector/vector.yaml:ro" \
-  timberio/vector:0.45.0-alpine \
+  timberio/vector:0.63.0-alpine \
   test /etc/vector/vector.yaml

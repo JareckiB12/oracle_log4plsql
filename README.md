@@ -18,14 +18,14 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
                                                  │ WHERE ID > :sql_last_value
                                                  ▼
                                       ┌───────────────────────┐
-                                      │  Logstash 8.17        │
+                                      │  Logstash 9.5.7       │
                                       │  (ekstraktor JDBC)    │
                                       └──────────┬────────────┘
                                                  │ HTTP POST (json_batch)
-                                                 │ :8686/oracle/log4plsql
+                                                 │ :8080/oracle/log4plsql
                                                  ▼
                                       ┌───────────────────────┐
-                                      │  Vector 0.45          │
+                                      │  Vector 0.63.0        │
                                       │  (agregator parsujący)│
                                       │  - VRL: @timestamp    │
                                       │  - VRL: ORA-* / JSON  │
@@ -35,7 +35,7 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
                                          │                  │
                          Bulk API (_id)  ▼                  ▼  NDJSON
                               ┌───────────────────┐  ┌─────────────────────┐
-                              │  OpenSearch 2.19  │  │ ./output/*.ndjson   │
+                              │  OpenSearch 3.10.1│  │ ./output/*.ndjson   │
                               └─────────┬─────────┘  └─────────────────────┘
                                         │
                                         ▼
@@ -50,10 +50,10 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
 |---|---|---|
 | `oracle` | `gvenzl/oracle-free:23-slim-faststart` | Baza Oracle 23ai z wiernym schematem `log4plsql` (`TLOG`, `TLOGLEVEL`, `SQ_STLOG`, pakiet `PLOG`) i kontem read-only `LOGSTASH_RO`. |
 | `log-generator` | `python:3.12-slim` + `oracledb` | Ciągłe zasilanie `TLOG` przez wywołania `LOG4PLSQL.PLOG.*` (różne formaty wpisów i poziomy logów). |
-| `logstash` | `logstash:8.17.3` + `ojdbc11` | Przyrostowe pobieranie rekordów przez `logstash-input-jdbc` (z trwałym plikiem stanu na wolumenie) i wysyłka do Vectora. |
-| `vector` | `timberio/vector:0.45.0-alpine` | Agregator parsujący: normalizacja, parsowanie błędów `ORA-*`/JSON/`key=value`, maskowanie PII, routing i wysyłka do OpenSearch oraz plików NDJSON. |
-| `opensearch` | `opensearchproject/opensearch:2.19.1` | Magazyn i wyszukiwarka sparsowanych logów (indeksy dzienne `oracle-log4plsql-YYYY.MM.DD`). |
-| `opensearch-dashboards` | `opensearchproject/opensearch-dashboards:2.19.1` | Interfejs WWW (`http://localhost:5601`) do eksploracji, filtrowania i wizualizacji logów. |
+| `logstash` | `logstash:9.5.7` + `ojdbc11` | Przyrostowe pobieranie rekordów przez `logstash-input-jdbc` (z trwałym plikiem stanu na wolumenie) i wysyłka do Vectora. |
+| `vector` | `timberio/vector:0.63.0-alpine` | Agregator parsujący: normalizacja, parsowanie błędów `ORA-*`/JSON/`key=value`, maskowanie PII, routing i wysyłka do OpenSearch oraz plików NDJSON. |
+| `opensearch` | `opensearchproject/opensearch:3.10.1` | Magazyn i wyszukiwarka sparsowanych logów (indeksy dzienne `oracle-log4plsql-YYYY.MM.DD`). |
+| `opensearch-dashboards` | `opensearchproject/opensearch-dashboards:3.10.0` | Interfejs WWW (`http://localhost:5601`) do eksploracji, filtrowania i wizualizacji logów. |
 
 ---
 

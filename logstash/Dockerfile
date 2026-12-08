@@ -1,4 +1,4 @@
-FROM docker.elastic.co/logstash/logstash:8.17.3
+FROM docker.elastic.co/logstash/logstash:9.5.7
 
 USER root
 
