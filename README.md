@@ -394,18 +394,41 @@ Przykładowa architektura dla ~170 baz Oracle sprowadza się do **~12–20 insta
 3. **Jitter w harmonogramie (`schedule`)**: rozłożenie startów pollingu w różnych sekundach (np. baza 1: `0,15,30,45 * * * * *`, baza 2: `1,16,31,46 * * * * *`), aby 30 baz nie odpytywało jednocześnie w tej samej sekundzie (*thundering herd*).
 4. **Krótkie timeouty JDBC**: przy dużej flocie zawsze część baz ma okna serwisowe — ustaw `oracle.net.CONNECT_TIMEOUT=5000`, `oracle.jdbc.ReadTimeout=15000` oraz `jdbc_validate_connection => true`, aby niedostępna baza nie blokowała wątków.
 5. **Konfiguracja jako kod (GitOps)**: centralny inwentarz baz (`databases.yaml`: nazwa, JDBC URL, tier, shard, interwał, referencja do sekretu) + automatyczne generowanie plików `.conf` (Jinja2 / Helm / Ansible), dzięki czemu przeniesienie bazy między Tierami to zmiana jednej linii.
-6. **Opcjonalna ewolucja warstwy ekstraktora**: jeśli utrzymanie ~15 JVM-ów Logstasha okaże się zbyt ciężkie zasobowo, samą warstwę przed Vectorem można zastąpić jednym lekkim pollerem (np. Go z goroutines lub Python `oracledb` async, ~200–300 MB RAM dla wszystkich ~170 baz) wysyłającym ten sam format `json_batch` na endpoint HTTP Vectora — bez zmian w Vectorze i OpenSearch.
+6. **Opcjonalna ewolucja warstwy ekstraktora**: jeśli utrzymanie ~15 JVM-ów Logstasha okaże się zbyt ciężkie zasobowo lub operacyjnie, samą warstwę przed Vectorem można całkowicie zastąpić jednym lekkim pollerem wysyłającym ten sam kontrakt (`HTTP POST json_batch + gzip`) na endpoint Vectora — bez jakichkolwiek zmian w Vectorze i OpenSearch (szczegóły poniżej).
+
+### Alternatywa dla Logstasha przy dużej flocie: własny poller przed Vectorem
+
+Ponieważ całe parsowanie, normalizację i routing Data Streamów realizuje już **Vector**, rola Logstasha sprowadza się wyłącznie do cyklicznego `SELECT`, zapisu checkpointu `last_id` oraz wysyłki `HTTP POST` z gzip. Przy ~170 bazach narzut ~15 instancji JVM+JRuby (~25–40 GB RAM) można zredukować o **~98%**, zastępując warstwę Logstasha jednym lekkim serwisem.
+
+W przypadku Oracle kluczowym kryterium wyboru języka jest **oficjalny sterownik w trybie *thin*** (bez Oracle Instant Client) — Oracle utrzymuje go oficjalnie tylko dla **4 ekosystemów: Java, .NET/C#, Python i Node.js**.
+
+| Technologia | Sterownik Oracle | Instant Client? | RAM (~170 baz) | Przepustowość (1 proces) | Kluczowe zalety i ograniczenia |
+|---|---|---|---|---|---|
+| **Logstash** *(~15 instancji)* | **`ojdbc11`** *(oficjalny thin)* | Nie | **~25 – 40 GB** | ~8 – 20k EPS / instancję | Gotowy produkt (*off-the-shelf*), brak własnego kodu do utrzymania; największy narzut RAM/CPU (JVM + JRuby). |
+| **Java 21+ (Virtual Threads)** | **`ojdbc11`** *(oficjalny thin)* | Nie | **~200 – 400 MB** *(GraalVM: ~100 MB)* | **50 – 100k+ EPS** | **Najlepszy balans**: oficjalny „złoty standard” sterownika Oracle (Wallet/TCPS/Kerberos/RAC), 171 lekkich wirtualnych wątków (Project Loom), brak narzutu JRuby/Logstasha, wielordzeniowość. |
+| **C# / .NET 8+** | **`Oracle.ManagedDataAccess.Core`** *(oficjalny thin)* | Nie | **~150 – 350 MB** | **40 – 80k+ EPS** | Prawdziwe `async/await`, brak GIL, szybki `System.Text.Json`, oficjalny thin driver Oracle. |
+| **Python (`oracledb` + `asyncio` + `orjson`)** | **`python-oracledb`** *(oficjalny thin)* | Nie | **~200 – 450 MB** | **5 – 15k EPS** *(2–3 repliki: 30k+ EPS)* | Najszybszy rozwój i najprostszy kod; oficjalny thin driver Oracle z natywnym `asyncio`; ograniczenie 1 rdzenia per proces (GIL — łatwo skalowane 2–3 replikami przy <1 GB RAM). |
+| **Go (`go-ora` / `godror` + goroutines)** | `go-ora` *(community)* lub `godror` *(ODPI-C)* | Nie (`go-ora`) / **Tak** (`godror`) | **~100 – 250 MB** | **40 – 100k+ EPS** | Najmniejszy obraz (~20 MB z `go-ora`), start <0,1 s, wielordzeniowość, niskie GC; haczyk: `go-ora` jest community (wymaga weryfikacji specyficznego auth Oracle), a `godror` wymaga CGO + Instant Client. |
+| **Node.js / TypeScript** | **`node-oracledb`** *(oficjalny thin)* | Nie | **~150 – 350 MB** | **10 – 25k EPS** | Oficjalny thin driver Oracle, szybki JSON (V8); 1 wątek event-loopa per proces. |
+| **Rust (`oracle` / `sibyl` + Tokio)** | Community FFI nad ODPI-C | **Tak** (~130 MB) | **~40 – 120 MB** | **100k+ EPS** | Najniższy RAM i brak GC, ale przy Oracle traci atut „czystej statycznej binarki” przez wymóg Instant Clienta + blokujące wywołania C (`spawn_blocking`) i wyższy koszt rozwoju. |
+
+#### Rekomendacja wyboru wg sytuacji zespołu
+* **Zero własnego kodu do utrzymania** → zostań przy **Logstashu** (podział 3-Tierowy na ~15 instancji).
+* **Zespół Java / środowisko korporacyjne Oracle** → **Java 21 (Virtual Threads) + `ojdbc11`**.
+* **Zespół .NET** → **C# / .NET 8+ + `Oracle.ManagedDataAccess.Core`**.
+* **Zespół DevOps / Platform, ruch ≤ 15–25k EPS** → **Python (`oracledb` thin + `asyncio` + `orjson`)**.
+* **Zespół Go / SRE, ruch 30k+ EPS** → **Go** (`go-ora` po testach zgodności z auth Oracle lub `godror`).
 
 ---
 
 ## Rozwiązywanie problemów (Troubleshooting)
 
-* **Logstash nie może połączyć się z Oracle**: sprawdź `docker compose logs logstash` oraz status Oracle `docker compose ps`. Jeśli zmieniłeś hasła w `.env` po utworzeniu wolumenu `oracle-data`, wykonaj `./stop.sh --clean && ./start.sh`.
+* **Logstash nie może połączyć się z Oracle**: sprawdź `docker compose logs logstash-tier1 logstash-tier2` oraz status Oracle `docker compose ps`. Jeśli zmieniłeś hasła w `.env` po utworzeniu wolumenu `oracle-data`, wykonaj `./stop.sh --clean && ./start.sh`.
 * **Brak danych w OpenSearch Dashboards**: upewnij się, że w prawym górnym rogu Discover wybrany jest zakres czasu (np. *Last 15 minutes*) oraz uruchom `./scripts/verify_pipeline.sh`.
 * **Strefa czasowa w Oracle vs przeglądarka**: Oracle w kontenerze domyślnie pracuje w UTC, a Dashboards przelicza `@timestamp` na strefę czasową przeglądarki.
 * **Sprawdzenie logów dowolnego komponentu**:
   ```bash
-  docker compose logs -f logstash
+  docker compose logs -f logstash-tier1 logstash-tier2
   docker compose logs -f vector
   docker compose logs -f oracle
   ```
