@@ -1,0 +1,155 @@
+{
+  "uid": "vector-cluster",
+  "title": "Vector Cluster (3x Nodes) — Parsing, Buffers & OpenSearch Sink",
+  "tags": ["vector", "vrl", "opensearch", "aggregator"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Vector Nodes UP",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "count(up{job=\"vector\"} == 1)", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "green", "value": 3 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Cluster Ingest Rate (EPS)",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(vector_component_received_events_total{component_id=\"logstash_http\"}[1m]))", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "OpenSearch Output Rate (EPS)",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(vector_component_sent_events_total{component_id=\"opensearch_all\"}[1m]))", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Total Events Parsed (VRL)",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(vector_component_sent_events_total{component_id=\"parse_log4plsql\"})", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Buffered Events (All Nodes)",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(vector_buffer_size_events)", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Max Node Uptime",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "max(vector_uptime_seconds)", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Ingest Rate per Vector Node (HTTP Source EPS)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (rate(vector_component_received_events_total{component_id=\"logstash_http\"}[1m]))", "legendFormat": "{{instance}} ingest", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "OpenSearch Sink Rate per Vector Node (EPS)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (rate(vector_component_sent_events_total{component_id=\"opensearch_all\"}[1m]))", "legendFormat": "{{instance}} -> OpenSearch", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Events/sec by Vector Component (Source -> VRL -> Route -> Sinks)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (component_id) (rate(vector_component_sent_events_total{component_id=~\"logstash_http|parse_log4plsql|route_by_severity|opensearch_all|file_all|file_errors\"}[1m]))", "legendFormat": "{{component_id}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "HTTP Server Handler & OpenSearch Client RTT Latency (avg)",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (rate(vector_http_server_handler_duration_seconds_sum[1m])) / clamp_min(sum by (instance) (rate(vector_http_server_handler_duration_seconds_count[1m])), 0.001)", "legendFormat": "{{instance}} http_server", "refId": "A" },
+        { "expr": "sum by (instance) (rate(vector_http_client_rtt_seconds_sum[1m])) / clamp_min(sum by (instance) (rate(vector_http_client_rtt_seconds_count[1m])), 0.001)", "legendFormat": "{{instance}} -> opensearch RTT", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Data Throughput (Bytes/sec Received vs Sent to OpenSearch)",
+      "gridPos": { "x": 0, "y": 20, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (rate(vector_component_received_bytes_total{component_id=\"logstash_http\"}[1m]))", "legendFormat": "{{instance}} IN", "refId": "A" },
+        { "expr": "sum by (instance) (rate(vector_component_sent_bytes_total{component_id=\"opensearch_all\"}[1m]))", "legendFormat": "{{instance}} OUT", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "Bps" } }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Internal Buffer Events & Component Utilization per Node",
+      "gridPos": { "x": 8, "y": 20, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (vector_buffer_size_events)", "legendFormat": "{{instance}} buffer events", "refId": "A" },
+        { "expr": "max by (instance) (vector_utilization)", "legendFormat": "{{instance}} max utilization", "refId": "B" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "HTTP Server Responses & OpenSearch Bulk Client Responses",
+      "gridPos": { "x": 16, "y": 20, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (rate(vector_http_server_responses_sent_total[1m]))", "legendFormat": "{{instance}} server resp/s", "refId": "A" },
+        { "expr": "sum by (instance) (rate(vector_http_client_responses_total[1m]))", "legendFormat": "{{instance}} os bulk resp/s", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    }
+  ]
+}

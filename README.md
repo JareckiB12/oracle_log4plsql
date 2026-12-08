@@ -258,7 +258,37 @@ Wszystkie komponenty są automatycznie podpięte do **Prometheusa** (`http://loc
    * Stan bufora Segment WAL (bajty na dysku, kolejka paczek/zdarzeń, backpressure, DLQ).
    * Stan Circuit Breakerów i wykres `poller_vector_requests_total` w podziale na `primary` (HAProxy) vs `fallback` (bezpośrednie Vectory) — idealny do obserwacji testu `./scripts/simulate_haproxy_outage.sh`.
    * Per-PDB status (`poller_db_up`), EPS, średnia latencja zapytań Oracle oraz błędy wg kategorii (`transient` / `auth` / `schema`).
-3. **HAProxy Stats UI**: http://localhost:8404/stats (live podgląd healthchecków `vector-1/2/3` i kolejek).
+3. **HAProxy — Load Balancer & Vector Cluster (`03-haproxy-cluster.json`)**:
+   * Status frontendu `vector_ingest` i aktywnych serwerów `vector-1/2/3`, podział requestów round-robin, kody odpowiedzi `2xx/4xx/5xx`, średni czas odpowiedzi per backend, ruch sieciowy (Bytes In/Out), błędy/retry i głębokość kolejki.
+4. **Vector Cluster (3× Nodes) — Parsing, Buffers & OpenSearch Sink (`04-vector-cluster.json`)**:
+   * EPS na wejściu (`logstash_http`), w transformacjach VRL (`parse_log4plsql`, `route_by_severity`) i na wyjściu do OpenSearch (`opensearch_all`) per węzeł `vector-1/2/3`, latencje HTTP server i RTT klienta OpenSearch, przepustowość w bajtach, wewnętrzne bufory oraz utylizacja komponentów.
+5. **Benchmark: Logstash vs Java 21 Poller (`05-logstash-vs-java-benchmark.json`)**:
+   * Bezpośrednie zestawienie EPS, łącznego RAM (Heap + Non-Heap), CPU (% rdzenia), efektywności pamięciowej (`EPS / 100 MiB`), czasu GC, liczby wątków OS oraz indeksowania per PDB.
+6. **HAProxy Stats UI**: http://localhost:8404/stats (live podgląd healthchecków `vector-1/2/3` i kolejek).
+
+---
+
+## Wyniki benchmarku 5-minutowego (Java 21 Poller vs Logstash)
+
+Przeprowadzono 5-minutowy test maksymalnego obciążenia (`./scripts/run_benchmark_5m.sh 300`) na 8 bazach Oracle PDB (**4 PDB → Java 21 Poller**, **4 PDB → Logstash Tier 1 + Tier 2**), oba kolektory z `ojdbc11`, kursorem bez `OFFSET`, `FETCH FIRST 50000`, buforem 2 s na `COMMIT` i kompresją `gzip`. Pełny raport HTML z wykresem znajduje się w [`reports/benchmark-logstash-vs-java-poller.html`](reports/benchmark-logstash-vs-java-poller.html).
+
+![Grafana Benchmark: Logstash vs Java 21 Poller](reports/assets/benchmark-grafana-5m.jpg)
+
+### Zestawienie główne (300 s + 25 s opróżniania buforów)
+
+| Metryka | **Java 21 Poller** *(1 kontener, 4 PDB)* | **Logstash** *(Tier 1 + Tier 2, 4 PDB)* | Przewaga Java 21 Pollera |
+|---|---:|---:|---|
+| **Dostarczone do OpenSearch** | **629 566** (100%) | **620 561** (100%) | łącznie **1 250 127 dok.** bez strat |
+| **Średni throughput (EPS)** | **2 098,6 EPS** | **2 068,5 EPS** | łącznie **4 167,1 EPS** (limit zapisu Oracle) |
+| **Średni RAM kontenera** | **238,0 MiB** *(max 244,8 MiB)* | **1 937,6 MiB** *(max 1 950,9 MiB)* | **8,1× mniej RAM** |
+| **Średnie CPU (100% = 1 rdzeń)** | **3,2%** *(max 14,2%)* | **18,6%** *(tier2 max 89,7%)* | **5,7× mniej CPU** |
+| **Efektywność RAM (EPS / 100 MiB)** | **881,6 EPS** | **106,8 EPS** | **8,3× wyższa** |
+| **Efektywność CPU (EPS / 1 rdzeń)** | **~64 837 EPS/rdzeń** | **~11 133 EPS/rdzeń** | **5,8× wyższa** |
+
+### Zachowanie warstwy HAProxy + 3× Vector + OpenSearch podczas testu
+* **`loglab-haproxy`**: śr. **1,1% CPU** (max 5,5%) i **11,7 MiB RAM** przy >4 100 EPS.
+* **Podział na 3 węzły Vectora**: `vector-1` **417 840 dok. (33,42%)**, `vector-2` **413 295 dok. (33,06%)**, `vector-3` **418 992 dok. (33,52%)** — każdy węzeł zużył ~18–20% CPU i ~135–155 MiB RAM.
+* **`loglab-oracle`** (8 PDB): śr. 58,9% CPU, 2,5 GiB RAM; **`loglab-opensearch`**: śr. 74,8% CPU, 1,05 GiB RAM.
 
 ---
 

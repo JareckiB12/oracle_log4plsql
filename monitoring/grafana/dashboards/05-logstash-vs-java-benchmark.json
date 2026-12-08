@@ -1,0 +1,155 @@
+{
+  "uid": "logstash-vs-java-benchmark",
+  "title": "Benchmark: Logstash vs Java 21 Poller (Performance & Resources)",
+  "tags": ["benchmark", "logstash", "java-poller", "performance", "resources"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Java Poller Throughput (EPS)",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(poller_events_sent_total[30s]))", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ops", "color": { "mode": "fixed", "fixedColor": "green" } } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Logstash Total Throughput (EPS)",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(logstash_pipeline_events_out_total[30s]))", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ops", "color": { "mode": "fixed", "fixedColor": "orange" } } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Java Poller JVM RAM (Heap+NonHeap)",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(jvm_memory_used_bytes{job=\"java-poller\"})", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "bytes", "color": { "mode": "fixed", "fixedColor": "green" } } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Logstash Total JVM RAM (Tier1+Tier2)",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(logstash_jvm_total_used_bytes)", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "bytes", "color": { "mode": "fixed", "fixedColor": "orange" } } }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Java Poller CPU (% of 1 Core)",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "rate(process_cpu_time_ns_total{job=\"java-poller\"}[30s]) / 1e9 * 100", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percent", "color": { "mode": "fixed", "fixedColor": "green" } } }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Logstash Total CPU (% of 1 Core)",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(logstash_process_cpu_seconds_total[30s])) * 100", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percent", "color": { "mode": "fixed", "fixedColor": "orange" } } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Throughput Comparison (EPS): Java 21 Poller vs Logstash (Total & Per Instance)",
+      "gridPos": { "x": 0, "y": 4, "w": 14, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(poller_events_sent_total[30s]))", "legendFormat": "Java 21 Poller (sent)", "refId": "A" },
+        { "expr": "sum(rate(poller_events_fetched_total[30s]))", "legendFormat": "Java 21 Poller (fetched)", "refId": "B" },
+        { "expr": "sum(rate(logstash_pipeline_events_out_total[30s]))", "legendFormat": "Logstash TOTAL (Tier1+Tier2)", "refId": "C" },
+        { "expr": "sum by (instance) (rate(logstash_pipeline_events_out_total[30s]))", "legendFormat": "{{instance}}", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 8,
+      "type": "bargauge",
+      "title": "Total Documents Indexed in OpenSearch: Java Poller vs Logstash",
+      "gridPos": { "x": 14, "y": 4, "w": 10, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(opensearch_collector_docs_count{collector=\"java-poller\"})", "legendFormat": "Java 21 Poller (4 DBs)", "refId": "A" },
+        { "expr": "sum(opensearch_collector_docs_count{collector=~\"logstash-.*\"})", "legendFormat": "Logstash Total (4 DBs)", "refId": "B" },
+        { "expr": "opensearch_collector_docs_count{collector=~\"logstash-.*\"}", "legendFormat": "{{collector}}", "refId": "C" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "JVM Total Memory (Heap + Non-Heap): Java Poller vs Logstash",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(jvm_memory_used_bytes{job=\"java-poller\"})", "legendFormat": "Java 21 Poller (total)", "refId": "A" },
+        { "expr": "sum(jvm_memory_used_bytes{job=\"java-poller\",area=\"heap\"})", "legendFormat": "Java 21 Poller (heap)", "refId": "B" },
+        { "expr": "sum(logstash_jvm_total_used_bytes)", "legendFormat": "Logstash TOTAL (Tier1+Tier2)", "refId": "C" },
+        { "expr": "logstash_jvm_total_used_bytes", "legendFormat": "{{instance}} (total)", "refId": "D" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "CPU Usage (% of 1 Core): Java Poller vs Logstash",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "rate(process_cpu_time_ns_total{job=\"java-poller\"}[30s]) / 1e9 * 100", "legendFormat": "Java 21 Poller", "refId": "A" },
+        { "expr": "sum(rate(logstash_process_cpu_seconds_total[30s])) * 100", "legendFormat": "Logstash TOTAL (Tier1+Tier2)", "refId": "B" },
+        { "expr": "rate(logstash_process_cpu_seconds_total[30s]) * 100", "legendFormat": "{{instance}}", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent" } }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Memory Efficiency: EPS per 100 MiB of JVM RAM (Higher = Better)",
+      "gridPos": { "x": 0, "y": 20, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(poller_events_sent_total[30s])) / (sum(jvm_memory_used_bytes{job=\"java-poller\"}) / (100 * 1024 * 1024))", "legendFormat": "Java 21 Poller (EPS / 100 MiB)", "refId": "A" },
+        { "expr": "sum(rate(logstash_pipeline_events_out_total[30s])) / (sum(logstash_jvm_total_used_bytes) / (100 * 1024 * 1024))", "legendFormat": "Logstash Total (EPS / 100 MiB)", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "GC Time (s/s) & Live OS Threads: Java Poller vs Logstash",
+      "gridPos": { "x": 8, "y": 20, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(jvm_gc_pause_seconds_sum{job=\"java-poller\"}[1m]))", "legendFormat": "Java Poller GC s/s", "refId": "A" },
+        { "expr": "sum(rate(logstash_jvm_gc_time_seconds_total[1m]))", "legendFormat": "Logstash Total GC s/s", "refId": "B" },
+        { "expr": "jvm_threads_live_threads{job=\"java-poller\"}", "legendFormat": "Java Poller OS threads", "refId": "C" },
+        { "expr": "sum(logstash_jvm_threads_live)", "legendFormat": "Logstash Total OS threads", "refId": "D" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Per-PDB Indexing Rate in OpenSearch (4 Logstash DBs vs 4 Java DBs)",
+      "gridPos": { "x": 16, "y": 20, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "rate(opensearch_source_db_docs_count[1m])", "legendFormat": "{{source_db}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    }
+  ]
+}

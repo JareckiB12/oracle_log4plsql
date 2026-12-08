@@ -22,6 +22,7 @@ scrape_configs:
           - "vector-3:9598"
 
   - job_name: "logstash-and-opensearch"
+    honor_labels: true
     metrics_path: "/metrics"
     static_configs:
       - targets: ["metrics-bridge:9105"]

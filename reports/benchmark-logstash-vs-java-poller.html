@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Raport Benchmarku: Java 21 Poller vs Logstash (Oracle log4plsql → HAProxy → 3× Vector → OpenSearch)</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #181b24;
+      --surface-2: #1f2430;
+      --border: #2c3344;
+      --text: #e6ebf5;
+      --muted: #98a4bc;
+      --green: #3ddc84;
+      --orange: #ff9f43;
+      --blue: #54a0ff;
+      --purple: #a29bfe;
+      --accent-bg: rgba(61, 220, 132, 0.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 36px 24px 64px;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 24px;
+      margin-bottom: 32px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--green);
+      background: var(--accent-bg);
+      border: 1px solid rgba(61, 220, 132, 0.35);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 30px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      margin-top: 16px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .meta span strong { color: var(--text); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 16px;
+      margin-bottom: 36px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .kpi-value {
+      font-size: 28px;
+      font-weight: 700;
+      margin: 6px 0 4px;
+    }
+    .kpi-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .green { color: var(--green); }
+    .orange { color: var(--orange); }
+    .blue { color: var(--blue); }
+    .purple { color: var(--purple); }
+
+    section {
+      margin-bottom: 40px;
+    }
+    h2 {
+      font-size: 21px;
+      margin: 0 0 14px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    p { color: #d1d8e6; }
+
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 12px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.highlight { background: rgba(61, 220, 132, 0.07); }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .pill-green { background: rgba(61, 220, 132, 0.16); color: var(--green); }
+    .pill-orange { background: rgba(255, 159, 67, 0.16); color: var(--orange); }
+    .pill-blue { background: rgba(84, 160, 255, 0.16); color: var(--blue); }
+
+    .screenshot-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      text-align: center;
+    }
+    .screenshot-card img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+      margin: 0 auto;
+    }
+    .screenshot-caption {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .card h3 {
+      margin: 0 0 10px;
+      font-size: 16px;
+    }
+    ul {
+      margin: 0;
+      padding-left: 20px;
+      color: #d1d8e6;
+    }
+    li { margin-bottom: 8px; }
+    code {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 13px;
+      color: #c8d6f0;
+    }
+    footer {
+      margin-top: 48px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    @media print {
+      body { background: #fff; color: #111; }
+      .kpi-card, .table-wrap, .screenshot-card, .card {
+        background: #fff;
+        border-color: #ccc;
+      }
+      th { background: #f2f4f8; color: #333; }
+      p, li { color: #222; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <span class="badge">Benchmark 5 min • 1,25 mln zdarzeń • Zero strat</span>
+      <h1>Raport wydajności: Java 21 Poller vs Logstash</h1>
+      <p class="subtitle">
+        Symetryczny test maksymalnego obciążenia dla 8 baz Oracle PDB (<code>log4plsql</code>) →
+        Kolektory (4 PDB Logstash vs 4 PDB Java 21 Poller) → HAProxy 3.1 → 3× Vector 0.63 → OpenSearch 3.10 Data Streams
+      </p>
+      <div class="meta">
+        <span>Data testu: <strong>2026-12-08</strong></span>
+        <span>Czas trwania: <strong>300 s + 25 s drain</strong></span>
+        <span>Łączny wolumen: <strong>1 250 127 dokumentów</strong></span>
+        <span>Średni EPS: <strong>4 167,1 EPS</strong></span>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Łącznie dostarczono</div>
+        <div class="kpi-value blue">1 250 127</div>
+        <div class="kpi-sub">100% bez strat (4 167,1 śr. EPS)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Oszczędność RAM (Java)</div>
+        <div class="kpi-value green">8,1× mniej</div>
+        <div class="kpi-sub">238 MiB vs 1 938 MiB (Logstash Tier 1+2)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Oszczędność CPU (Java)</div>
+        <div class="kpi-value green">5,7× mniej</div>
+        <div class="kpi-sub">3,2% vs 18,6% śr. CPU (100% = 1 rdzeń)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Efektywność RAM</div>
+        <div class="kpi-value purple">881,6 EPS</div>
+        <div class="kpi-sub">na 100 MiB (vs 106,8 EPS w Logstashu)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Balans HAProxy (3× Vector)</div>
+        <div class="kpi-value orange">33 / 33 / 34%</div>
+        <div class="kpi-sub">HAProxy: zaledwie 1,1% CPU i 11,7 MiB RAM</div>
+      </div>
+    </section>
+
+    <section>
+      <h2>1. Zrzut dashboardu Grafana z przebiegu testu</h2>
+      <div class="screenshot-card">
+        <a href="assets/benchmark-grafana-5m.jpg" target="_blank" rel="noopener">
+          <img src="assets/benchmark-grafana-5m.jpg" alt="Grafana Benchmark Dashboard: Logstash vs Java 21 Poller">
+        </a>
+        <div class="screenshot-caption">
+          Dashboard <strong>Benchmark: Logstash vs Java 21 Poller (Performance &amp; Resources)</strong> uchwycony bezpośrednio po 5-minutowym teście maksymalnego obciążenia.
+          Wyraźnie widoczny identyczny poziom przepustowości (~2 100 EPS na stronę) przy ~8× niższym zużyciu pamięci, ~6× niższym CPU, 2,7× mniejszej liczbie wątków OS (~32 vs ~86) oraz ponad 8× wyższej efektywności EPS / 100 MiB RAM po stronie Java 21 Pollera.
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>2. Porównanie bezpośrednie: Java 21 Poller vs Logstash</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metryka (300 s obciążenia + 25 s opróżniania buforów)</th>
+              <th class="num">Java 21 Poller (1 kontener, 4 PDB)</th>
+              <th class="num">Logstash Tier 1 + Tier 2 (2 kontenery, 4 PDB)</th>
+              <th class="num">Relacja (Java vs Logstash)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Wiersze wstawione do Oracle (<code>LOG4PLSQL.TLOG</code>)</td>
+              <td class="num">629 500</td>
+              <td class="num">620 500</td>
+              <td class="num">symetrycznie (~50% / 50%)</td>
+            </tr>
+            <tr>
+              <td>Dokumenty dostarczone do OpenSearch Data Streams</td>
+              <td class="num"><strong>629 566</strong></td>
+              <td class="num"><strong>620 561</strong></td>
+              <td class="num"><span class="pill pill-blue">100% oba bez strat</span></td>
+            </tr>
+            <tr>
+              <td>Średnia przepustowość (EPS)</td>
+              <td class="num"><strong>2 098,6 EPS</strong></td>
+              <td class="num"><strong>2 068,5 EPS</strong></td>
+              <td class="num">limit po stronie zapisu Oracle</td>
+            </tr>
+            <tr class="highlight">
+              <td>Średnie zużycie pamięci kontenera (<code>docker stats</code>)</td>
+              <td class="num"><strong class="green">238,0 MiB</strong></td>
+              <td class="num"><strong class="orange">1 937,6 MiB</strong></td>
+              <td class="num"><span class="pill pill-green">8,1× mniej RAM</span></td>
+            </tr>
+            <tr>
+              <td>Szczytowe zużycie pamięci kontenera (Max RAM)</td>
+              <td class="num">244,8 MiB</td>
+              <td class="num">1 950,9 MiB</td>
+              <td class="num"><span class="pill pill-green">8,0× mniej Max RAM</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średnie zużycie CPU (100% = 1 rdzeń)</td>
+              <td class="num"><strong class="green">3,2%</strong></td>
+              <td class="num"><strong class="orange">18,6%</strong></td>
+              <td class="num"><span class="pill pill-green">5,7× mniej CPU</span></td>
+            </tr>
+            <tr>
+              <td>Szczytowe zużycie CPU (Max CPU)</td>
+              <td class="num">14,2%</td>
+              <td class="num">16,1% (tier1) + 89,7% (tier2)</td>
+              <td class="num"><span class="pill pill-green">brak pików GC/JRuby</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Efektywność pamięciowa (EPS na 100 MiB RAM)</td>
+              <td class="num"><strong class="green">881,6 EPS / 100 MiB</strong></td>
+              <td class="num">106,8 EPS / 100 MiB</td>
+              <td class="num"><span class="pill pill-green">8,3× wyższa</span></td>
+            </tr>
+            <tr>
+              <td>Efektywność CPU (ekstrapolacja EPS / 1 pełny rdzeń)</td>
+              <td class="num"><strong>~64 837 EPS / rdzeń</strong></td>
+              <td class="num">~11 133 EPS / rdzeń</td>
+              <td class="num"><span class="pill pill-green">5,8× wyższa</span></td>
+            </tr>
+            <tr>
+              <td>Liczba żywych wątków OS (wg metryk JVM)</td>
+              <td class="num">~32 (Virtual Threads)</td>
+              <td class="num">~86 (2 instancje JVM)</td>
+              <td class="num"><span class="pill pill-green">2,7× mniej wątków</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>3. Zużycie zasobów wszystkich komponentów (27 próbek <code>docker stats</code> co 10 s)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Kontener</th>
+              <th>Rola w teście</th>
+              <th class="num">Śr. CPU%</th>
+              <th class="num">Max CPU%</th>
+              <th class="num">Śr. RAM</th>
+              <th class="num">Max RAM</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="highlight">
+              <td><code>loglab-java-poller</code></td>
+              <td>4 PDB (<code>PAY</code>, <code>BILL</code>, <code>SHIP</code>, <code>ARCH</code>) + Segment WAL + gzip</td>
+              <td class="num"><strong class="green">3,2%</strong></td>
+              <td class="num">14,2%</td>
+              <td class="num"><strong class="green">238,0 MiB</strong></td>
+              <td class="num">244,8 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-logstash-tier1</code></td>
+              <td>1 PDB (<code>ERP</code> — dedykowany pipeline, +134 285 dok.)</td>
+              <td class="num">2,1%</td>
+              <td class="num">16,1%</td>
+              <td class="num">962,5 MiB</td>
+              <td class="num">963,6 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-logstash-tier2</code></td>
+              <td>3 PDB (<code>WMS</code>, <code>CRM</code>, <code>RPT</code> — wspólny pipeline, +486 276 dok.)</td>
+              <td class="num">16,5%</td>
+              <td class="num">89,7%</td>
+              <td class="num">975,1 MiB</td>
+              <td class="num">987,3 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-haproxy</code></td>
+              <td>Load balancer HTTP <code>roundrobin</code> (1,25 mln zdarzeń)</td>
+              <td class="num">1,1%</td>
+              <td class="num">5,5%</td>
+              <td class="num">11,7 MiB</td>
+              <td class="num">12,4 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-vector-1</code></td>
+              <td>Parsowanie VRL + routing Data Streams (<strong>417 840 dok. / 33,42%</strong>)</td>
+              <td class="num">18,3%</td>
+              <td class="num">54,8%</td>
+              <td class="num">144,0 MiB</td>
+              <td class="num">165,9 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-vector-2</code></td>
+              <td>Parsowanie VRL + routing Data Streams (<strong>413 295 dok. / 33,06%</strong>)</td>
+              <td class="num">19,9%</td>
+              <td class="num">56,4%</td>
+              <td class="num">155,3 MiB</td>
+              <td class="num">180,0 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-vector-3</code></td>
+              <td>Parsowanie VRL + routing Data Streams (<strong>418 992 dok. / 33,52%</strong>)</td>
+              <td class="num">18,8%</td>
+              <td class="num">48,9%</td>
+              <td class="num">134,7 MiB</td>
+              <td class="num">154,8 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-oracle</code></td>
+              <td>8 PDB (zapis 4 167 EPS + równoległe odczyty kursorami)</td>
+              <td class="num">58,9%</td>
+              <td class="num">88,4%</td>
+              <td class="num">2 502,4 MiB</td>
+              <td class="num">2 769,9 MiB</td>
+            </tr>
+            <tr>
+              <td><code>loglab-opensearch</code></td>
+              <td>Single-node 3.10.1 — Data Streams <code>prod</code> + <code>uat</code></td>
+              <td class="num">74,8%</td>
+              <td class="num">209,7%</td>
+              <td class="num">1 054,9 MiB</td>
+              <td class="num">1 208,3 MiB</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h3>4. Rozkład dokumentów per baza PDB</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Baza PDB</th>
+                <th>Kolektor</th>
+                <th class="num">Dokumenty</th>
+                <th class="num">Śr. EPS</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>PDB_WMS_PROD</code></td><td><span class="pill pill-orange">logstash-tier2</span></td><td class="num">169 518</td><td class="num">565,1</td></tr>
+              <tr><td><code>PDB_CRM_PROD</code></td><td><span class="pill pill-orange">logstash-tier2</span></td><td class="num">163 258</td><td class="num">544,2</td></tr>
+              <tr><td><code>PDB_ARCH_UAT</code></td><td><span class="pill pill-green">java-poller</span></td><td class="num">162 502</td><td class="num">541,7</td></tr>
+              <tr><td><code>PDB_SHIP_PROD</code></td><td><span class="pill pill-green">java-poller</span></td><td class="num">161 774</td><td class="num">539,2</td></tr>
+              <tr><td><code>PDB_PAY_PROD</code></td><td><span class="pill pill-green">java-poller</span></td><td class="num">159 025</td><td class="num">530,1</td></tr>
+              <tr><td><code>PDB_RPT_UAT</code></td><td><span class="pill pill-orange">logstash-tier2</span></td><td class="num">153 500</td><td class="num">511,7</td></tr>
+              <tr><td><code>PDB_BILL_PROD</code></td><td><span class="pill pill-green">java-poller</span></td><td class="num">146 265</td><td class="num">487,6</td></tr>
+              <tr><td><code>PDB_ERP_PROD</code></td><td><span class="pill pill-orange">logstash-tier1</span></td><td class="num">134 285</td><td class="num">447,6</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>5. Metodologia i kluczowe wnioski architektoniczne</h3>
+        <ul>
+          <li><strong>Symetryczne obciążenie</strong>: skrypt <code>scripts/run_benchmark_5m.sh 300</code> uruchomił 8 identycznych wątków PL/SQL ładujących paczki po 250 realistycznych rekordów (50% <code>key=value</code>, 20% JSON z e-mailem, 15% <code>WARN</code>, 12% wieloliniowy <code>ORA-00001</code> + <code>ORA-06512</code>, 3% <code>DEBUG</code> UTF-8).</li>
+          <li><strong>Oba kolektory używały identycznych optymalizacji</strong>: oficjalny <code>ojdbc11</code>, kursor bez <code>OFFSET</code> (<code>fetch_size=5000</code>), <code>FETCH FIRST 50000 ROWS ONLY</code>, bufor 2 s na opóźnione <code>COMMIT</code>-y oraz kompresja HTTP <code>gzip</code>.</li>
+          <li><strong>Zapas mocy Java 21 Pollera</strong>: przy 2 100 EPS (z włączonym trwałym zapisem do Segment WAL + <code>fsync</code>!) zużył zaledwie <strong>3,2% CPU</strong> i stabilne <strong>238 MiB RAM</strong>. Pozwala to obsłużyć flotę <strong>170+ baz Oracle</strong> w 1–2 lekkich kontenerach (~300–500 MiB RAM zamiast ~25–40 GiB dla ~15 instancji Logstasha).</li>
+          <li><strong>Warstwa agregacji HAProxy + 3× Vector</strong>: bez wysiłku wchłonęła 4 167 EPS z idealnym rozdziałem <strong>33,42% / 33,06% / 33,52%</strong> (dzięki <code>option http-server-close</code> i <code>balance roundrobin</code>).</li>
+        </ul>
+      </div>
+    </section>
+
+    <footer>
+      <span>Repozytorium: <code>oracle_log4plsql</code> • Środowisko: Oracle 23ai Free (8 PDB), Java 21 Poller, Logstash 9.5.7, HAProxy 3.1, Vector 0.63.0, OpenSearch 3.10.1</span>
+      <span>Reprodukcja: <code>./scripts/run_benchmark_5m.sh 300</code></span>
+    </footer>
+  </div>
+</body>
+</html>
