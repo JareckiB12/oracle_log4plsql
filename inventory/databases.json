@@ -1,0 +1,76 @@
+{
+  "databases": [
+    {
+      "name": "PDB_ERP_PROD",
+      "pdb": "PDB_ERP_PROD",
+      "env": "prod",
+      "tier": "tier1",
+      "logstash_instance": "logstash-tier1",
+      "pipeline_mode": "dedicated",
+      "schedule": "0,3,6,9,12,15,18,21,24,27,30,33,36,39,42,45,48,51,54,57 * * * * *",
+      "generator_interval_sec": 0.5,
+      "generator_batch_size": 5,
+      "description": "Główny system ERP — wysoki EPS (~10 EPS), dedykowany pipeline w logstash-tier1"
+    },
+    {
+      "name": "PDB_PAY_PROD",
+      "pdb": "PDB_PAY_PROD",
+      "env": "prod",
+      "tier": "tier1",
+      "logstash_instance": "logstash-tier1",
+      "pipeline_mode": "dedicated",
+      "schedule": "1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58 * * * * *",
+      "generator_interval_sec": 0.5,
+      "generator_batch_size": 4,
+      "description": "Bramka płatności — wysoki EPS (~8 EPS), dedykowany pipeline w logstash-tier1"
+    },
+    {
+      "name": "PDB_WMS_PROD",
+      "pdb": "PDB_WMS_PROD",
+      "env": "prod",
+      "tier": "tier2",
+      "logstash_instance": "logstash-tier2",
+      "pipeline_mode": "shared",
+      "schedule": "0,8,16,24,32,40,48,56 * * * * *",
+      "generator_interval_sec": 1.0,
+      "generator_batch_size": 3,
+      "description": "System magazynowy WMS — średni EPS (~3 EPS), współdzielony pipeline w logstash-tier2"
+    },
+    {
+      "name": "PDB_CRM_PROD",
+      "pdb": "PDB_CRM_PROD",
+      "env": "prod",
+      "tier": "tier2",
+      "logstash_instance": "logstash-tier2",
+      "pipeline_mode": "shared",
+      "schedule": "2,10,18,26,34,42,50,58 * * * * *",
+      "generator_interval_sec": 1.0,
+      "generator_batch_size": 2,
+      "description": "System CRM — średni EPS (~2 EPS), współdzielony pipeline w logstash-tier2"
+    },
+    {
+      "name": "PDB_RPT_UAT",
+      "pdb": "PDB_RPT_UAT",
+      "env": "uat",
+      "tier": "tier3",
+      "logstash_instance": "logstash-tier2",
+      "pipeline_mode": "shared",
+      "schedule": "4,12,20,28,36,44,52 * * * * *",
+      "generator_interval_sec": 2.5,
+      "generator_batch_size": 2,
+      "description": "Baza raportowa UAT — niski EPS (~0.8 EPS), współdzielony pipeline w logstash-tier2"
+    },
+    {
+      "name": "PDB_ARCH_UAT",
+      "pdb": "PDB_ARCH_UAT",
+      "env": "uat",
+      "tier": "tier3",
+      "logstash_instance": "logstash-tier2",
+      "pipeline_mode": "shared",
+      "schedule": "6,14,22,30,38,46,54 * * * * *",
+      "generator_interval_sec": 5.0,
+      "generator_batch_size": 2,
+      "description": "Baza archiwalna UAT — bardzo niski EPS (~0.4 EPS), używana m.in. do testu awarii/maintenance"
+    }
+  ]
+}

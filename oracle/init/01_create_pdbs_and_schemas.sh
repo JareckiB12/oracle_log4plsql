@@ -1,0 +1,182 @@
+#!/bin/bash
+set -euo pipefail
+
+# Odczyt listy PDB z /inventory/databases.json (bez wymagania Pythona w kontenerze Oracle)
+PDB_LIST=$(grep -oE '"pdb"[[:space:]]*:[[:space:]]*"[^"]+"' /inventory/databases.json | sed -E 's/.*"([^"]+)"$/\1/')
+
+echo "[init] Tworzenie i inicjalizacja baz PDB dla log4plsql:"
+echo "$PDB_LIST" | sed 's/^/  - /'
+
+for PDB in $PDB_LIST; do
+  echo ""
+  echo "[init] === Konfigurowanie bazy PDB: ${PDB} ==="
+  mkdir -p "/opt/oracle/oradata/FREE/${PDB}"
+
+  sqlplus -s / as sysdba <<EOF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+CREATE PLUGGABLE DATABASE ${PDB}
+  ADMIN USER pdbadmin IDENTIFIED BY "${ORACLE_PASSWORD}"
+  FILE_NAME_CONVERT = ('/opt/oracle/oradata/FREE/pdbseed/', '/opt/oracle/oradata/FREE/${PDB}/')
+  DEFAULT TABLESPACE USERS
+    DATAFILE '/opt/oracle/oradata/FREE/${PDB}/users01.dbf'
+    SIZE 20M AUTOEXTEND ON NEXT 10M MAXSIZE 500M;
+
+ALTER PLUGGABLE DATABASE ${PDB} OPEN;
+ALTER PLUGGABLE DATABASE ${PDB} SAVE STATE;
+
+ALTER SESSION SET CONTAINER = ${PDB};
+
+-- Właściciel schematu log4plsql
+CREATE USER LOG4PLSQL IDENTIFIED BY "${LOG4PLSQL_PASSWORD}"
+  DEFAULT TABLESPACE USERS
+  TEMPORARY TABLESPACE TEMP
+  QUOTA UNLIMITED ON USERS;
+
+GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE PROCEDURE, CREATE VIEW, CREATE TRIGGER TO LOG4PLSQL;
+
+-- Dedykowane konto read-only dla Logstasha
+CREATE USER LOGSTASH_RO IDENTIFIED BY "${LOGSTASH_DB_PASSWORD}"
+  DEFAULT TABLESPACE USERS
+  TEMPORARY TABLESPACE TEMP;
+
+GRANT CREATE SESSION TO LOGSTASH_RO;
+
+ALTER SESSION SET CURRENT_SCHEMA = LOG4PLSQL;
+
+CREATE TABLE LOG4PLSQL.TLOGLEVEL (
+    LLEVEL  NUMBER        CONSTRAINT PK_TLOGLEVEL PRIMARY KEY,
+    LCODE   VARCHAR2(10)  NOT NULL,
+    LDESC   VARCHAR2(255)
+);
+
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (10, 'OFF',   'Logging disabled');
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (20, 'FATAL', 'Severe error causing abort');
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (30, 'ERROR', 'Error event allowing continuation');
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (40, 'WARN',  'Potentially harmful situation');
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (50, 'INFO',  'Informational progress message');
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (60, 'DEBUG', 'Fine-grained diagnostic event');
+INSERT INTO LOG4PLSQL.TLOGLEVEL (LLEVEL, LCODE, LDESC) VALUES (70, 'ALL',   'All logging levels enabled');
+COMMIT;
+
+-- Każda PDB ma własną sekwencję SQ_STLOG startującą od 1 (test kolizji ID między bazami!)
+CREATE SEQUENCE LOG4PLSQL.SQ_STLOG
+    START WITH 1
+    INCREMENT BY 1
+    NOCACHE
+    ORDER;
+
+CREATE TABLE LOG4PLSQL.TLOG (
+    ID        NUMBER         CONSTRAINT PK_TLOG PRIMARY KEY,
+    LDATE     DATE           DEFAULT SYSDATE NOT NULL,
+    LHSECS    NUMBER,
+    LLEVEL    NUMBER         CONSTRAINT FK_TLOG_LEVEL REFERENCES LOG4PLSQL.TLOGLEVEL(LLEVEL),
+    LSECTION  VARCHAR2(2000),
+    LTEXTE    VARCHAR2(2000),
+    LUSER     VARCHAR2(30)   DEFAULT USER
+);
+
+CREATE INDEX LOG4PLSQL.IDX_TLOG_LDATE  ON LOG4PLSQL.TLOG (LDATE);
+CREATE INDEX LOG4PLSQL.IDX_TLOG_LLEVEL ON LOG4PLSQL.TLOG (LLEVEL);
+
+GRANT SELECT ON LOG4PLSQL.TLOG      TO LOGSTASH_RO;
+GRANT SELECT ON LOG4PLSQL.TLOGLEVEL TO LOGSTASH_RO;
+
+CREATE OR REPLACE SYNONYM LOGSTASH_RO.TLOG      FOR LOG4PLSQL.TLOG;
+CREATE OR REPLACE SYNONYM LOGSTASH_RO.TLOGLEVEL FOR LOG4PLSQL.TLOGLEVEL;
+
+CREATE OR REPLACE PACKAGE LOG4PLSQL.PLOG AS
+    LOFF   CONSTANT NUMBER := 10;
+    LFATAL CONSTANT NUMBER := 20;
+    LERROR CONSTANT NUMBER := 30;
+    LWARN  CONSTANT NUMBER := 40;
+    LINFO  CONSTANT NUMBER := 50;
+    LDEBUG CONSTANT NUMBER := 60;
+    LALL   CONSTANT NUMBER := 70;
+
+    PROCEDURE LOG(
+        p_level   IN NUMBER,
+        p_section IN VARCHAR2,
+        p_texte   IN VARCHAR2,
+        p_user    IN VARCHAR2 DEFAULT USER
+    );
+
+    PROCEDURE FATAL(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER);
+    PROCEDURE ERROR(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER);
+    PROCEDURE WARN (p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER);
+    PROCEDURE INFO (p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER);
+    PROCEDURE DEBUG(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER);
+END PLOG;
+/
+
+CREATE OR REPLACE PACKAGE BODY LOG4PLSQL.PLOG AS
+
+    PROCEDURE LOG(
+        p_level   IN NUMBER,
+        p_section IN VARCHAR2,
+        p_texte   IN VARCHAR2,
+        p_user    IN VARCHAR2 DEFAULT USER
+    ) IS
+        PRAGMA AUTONOMOUS_TRANSACTION;
+        v_hsecs NUMBER;
+        v_now   TIMESTAMP := SYSTIMESTAMP;
+    BEGIN
+        v_hsecs := FLOOR(EXTRACT(SECOND FROM v_now) * 100) - FLOOR(EXTRACT(SECOND FROM v_now)) * 100;
+
+        INSERT INTO LOG4PLSQL.TLOG (
+            ID,
+            LDATE,
+            LHSECS,
+            LLEVEL,
+            LSECTION,
+            LTEXTE,
+            LUSER
+        ) VALUES (
+            LOG4PLSQL.SQ_STLOG.NEXTVAL,
+            CAST(v_now AS DATE),
+            v_hsecs,
+            p_level,
+            SUBSTR(p_section, 1, 2000),
+            SUBSTR(p_texte, 1, 2000),
+            SUBSTR(NVL(p_user, USER), 1, 30)
+        );
+
+        COMMIT;
+    END LOG;
+
+    PROCEDURE FATAL(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER) IS
+    BEGIN
+        LOG(LFATAL, p_section, p_texte, p_user);
+    END FATAL;
+
+    PROCEDURE ERROR(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER) IS
+    BEGIN
+        LOG(LERROR, p_section, p_texte, p_user);
+    END ERROR;
+
+    PROCEDURE WARN(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER) IS
+    BEGIN
+        LOG(LWARN, p_section, p_texte, p_user);
+    END WARN;
+
+    PROCEDURE INFO(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER) IS
+    BEGIN
+        LOG(LINFO, p_section, p_texte, p_user);
+    END INFO;
+
+    PROCEDURE DEBUG(p_section IN VARCHAR2, p_texte IN VARCHAR2, p_user IN VARCHAR2 DEFAULT USER) IS
+    BEGIN
+        LOG(LDEBUG, p_section, p_texte, p_user);
+    END DEBUG;
+
+END PLOG;
+/
+
+EXIT;
+EOF
+
+  echo "[init] Baza PDB ${PDB} gotowa."
+done
+
+echo ""
+echo "[init] Wszystkie bazy PDB zostały utworzone i skonfigurowane!"

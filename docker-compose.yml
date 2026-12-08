@@ -11,12 +11,13 @@ services:
     volumes:
       - oracle-data:/opt/oracle/oradata
       - ./oracle/init:/container-entrypoint-initdb.d:ro
+      - ./inventory:/inventory:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh"]
       interval: 10s
       timeout: 5s
-      retries: 25
-      start_period: 20s
+      retries: 45
+      start_period: 30s
     networks:
       - loglab-net
 
@@ -29,12 +30,15 @@ services:
       oracle:
         condition: service_healthy
     environment:
-      ORACLE_DSN: oracle:1521/FREEPDB1
+      ORACLE_HOST: oracle
+      ORACLE_PORT: 1521
       ORACLE_USER: LOG4PLSQL
       ORACLE_PASSWORD: ${LOG4PLSQL_PASSWORD:-Log4PlsqlPass123}
-      GENERATOR_INTERVAL_SEC: ${GENERATOR_INTERVAL_SEC:-2}
-      GENERATOR_BATCH_SIZE: ${GENERATOR_BATCH_SIZE:-3}
-      GENERATOR_SEED_COUNT: ${GENERATOR_SEED_COUNT:-15}
+      INVENTORY_PATH: /inventory/databases.json
+      GENERATOR_PACE_MULTIPLIER: ${GENERATOR_PACE_MULTIPLIER:-1.0}
+      GENERATOR_SEED_COUNT: ${GENERATOR_SEED_COUNT:-10}
+    volumes:
+      - ./inventory:/inventory:ro
     networks:
       - loglab-net
 
@@ -75,7 +79,7 @@ services:
     entrypoint: ["/bin/bash", "/init/init_opensearch.sh"]
     environment:
       OPENSEARCH_URL: "http://opensearch:9200"
-      OPENSEARCH_DATA_STREAM: "logs-oracle.log4plsql-lab"
+      OPENSEARCH_DATA_STREAMS: "logs-oracle.log4plsql-prod logs-oracle.log4plsql-uat"
     volumes:
       - ./opensearch:/init:ro
     restart: "no"
@@ -129,10 +133,11 @@ services:
     networks:
       - loglab-net
 
-  logstash:
+  logstash-tier1:
     build:
       context: ./logstash
-    container_name: loglab-logstash
+    image: oracle-log4plsql-logstash:latest
+    container_name: loglab-logstash-tier1
     restart: unless-stopped
     depends_on:
       oracle:
@@ -141,18 +146,48 @@ services:
         condition: service_healthy
     environment:
       LS_JAVA_OPTS: "-Xms512m -Xmx512m"
-      ORACLE_JDBC_URL: "jdbc:oracle:thin:@//oracle:1521/FREEPDB1"
       ORACLE_RO_USER: "LOGSTASH_RO"
       ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
-      JDBC_POLL_SCHEDULE: ${JDBC_POLL_SCHEDULE:-*/5 * * * * *}
       VECTOR_URL: "http://vector:8080/oracle/log4plsql"
     ports:
-      - "${LOGSTASH_API_PORT:-9600}:9600"
+      - "${LOGSTASH_TIER1_API_PORT:-9601}:9600"
     volumes:
       - ./logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
-      - ./logstash/config/pipelines.yml:/usr/share/logstash/config/pipelines.yml:ro
-      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
-      - logstash-state:/usr/share/logstash/state
+      - ./logstash/generated/tier1/pipelines.yml:/usr/share/logstash/config/pipelines.yml:ro
+      - ./logstash/generated/tier1/pipeline:/usr/share/logstash/pipeline:ro
+      - logstash-tier1-state:/usr/share/logstash/state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/stats/pipelines >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 25
+      start_period: 30s
+    networks:
+      - loglab-net
+
+  logstash-tier2:
+    build:
+      context: ./logstash
+    image: oracle-log4plsql-logstash:latest
+    container_name: loglab-logstash-tier2
+    restart: unless-stopped
+    depends_on:
+      oracle:
+        condition: service_healthy
+      vector:
+        condition: service_healthy
+    environment:
+      LS_JAVA_OPTS: "-Xms512m -Xmx512m"
+      ORACLE_RO_USER: "LOGSTASH_RO"
+      ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
+      VECTOR_URL: "http://vector:8080/oracle/log4plsql"
+    ports:
+      - "${LOGSTASH_TIER2_API_PORT:-9602}:9600"
+    volumes:
+      - ./logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
+      - ./logstash/generated/tier2/pipelines.yml:/usr/share/logstash/config/pipelines.yml:ro
+      - ./logstash/generated/tier2/pipeline:/usr/share/logstash/pipeline:ro
+      - logstash-tier2-state:/usr/share/logstash/state
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/stats/pipelines >/dev/null"]
       interval: 10s
@@ -165,7 +200,8 @@ services:
 volumes:
   oracle-data:
   opensearch-data:
-  logstash-state:
+  logstash-tier1-state:
+  logstash-tier2-state:
 
 networks:
   loglab-net:

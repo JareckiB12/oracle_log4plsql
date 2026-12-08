@@ -37,7 +37,7 @@ if [ ! -f .env ]; then
   cp .env.example .env
 fi
 
-# Wczytanie zmiennych bez rozwijania masek plików (np. '*' w JDBC_POLL_SCHEDULE)
+# Wczytanie zmiennych bez rozwijania masek plików
 set -a
 set -f
 # shellcheck disable=SC1091
@@ -47,7 +47,16 @@ set +a
 
 mkdir -p output
 
-echo "[start] Uruchamianie labu Oracle (log4plsql) -> Logstash -> Vector -> OpenSearch..."
+# Generowanie konfiguracji Logstash (tier1 + tier2) z inventory/databases.json wyłącznie w kontenerze
+echo "[start] Generowanie konfiguracji Logstash (tier1 + tier2) z inventory/databases.json..."
+docker run --rm \
+  -u "$(id -u):$(id -g)" \
+  -v "$PWD:/work" \
+  -w /work \
+  python:3.12-slim \
+  python3 /work/scripts/render_configs.py
+
+echo "[start] Uruchamianie labu: 6 baz Oracle (PDB) -> 2x Logstash -> Vector -> OpenSearch Data Streams..."
 docker compose up -d $BUILD_FLAG
 
 wait_for_healthy() {
@@ -62,7 +71,7 @@ wait_for_healthy() {
     if [ -n "$cid" ]; then
       local status
       status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo "starting")"
-      if [ "$status" = "healthy" ] || [ "$status" = "running" -a "$service" = "log-generator" ]; then
+      if [ "$status" = "healthy" ] || { [ "$status" = "running" ] && [ "$service" = "log-generator" ]; }; then
         echo " OK (${elapsed}s)"
         return 0
       fi
@@ -81,14 +90,15 @@ wait_for_healthy() {
   return 1
 }
 
-wait_for_healthy oracle 240
+wait_for_healthy oracle 360
 wait_for_healthy opensearch 180
 wait_for_healthy vector 90
-wait_for_healthy logstash 180
+wait_for_healthy logstash-tier1 180
+wait_for_healthy logstash-tier2 180
 wait_for_healthy opensearch-dashboards 180
 wait_for_healthy log-generator 60
 
-# Automatyczne utworzenie Index Pattern w OpenSearch Dashboards dla Data Stream (idempotentnie)
+# Automatyczne utworzenie Index Pattern w OpenSearch Dashboards obejmującego prod + uat Data Streams
 echo "[start] Konfigurowanie Index Pattern 'logs-oracle.log4plsql-*' w OpenSearch Dashboards..."
 docker compose exec -T opensearch curl -sf -X POST \
   "http://opensearch-dashboards:5601/api/saved_objects/index-pattern/logs-oracle-log4plsql" \
@@ -100,21 +110,24 @@ docker compose exec -T opensearch curl -sf -X POST \
 cat <<EOF
 
 ===============================================================================
-  Lab Oracle log4plsql -> Logstash -> Vector -> OpenSearch jest GOTOWY!
+  Lab: 6 baz Oracle (PDB) -> 2x Logstash -> Vector -> OpenSearch Data Streams
 ===============================================================================
   OpenSearch Dashboards : http://localhost:${DASHBOARDS_PORT:-5601}/app/discover
   OpenSearch API        : http://localhost:${OPENSEARCH_PORT:-9200}
+    - Data Stream PROD  : logs-oracle.log4plsql-prod (ERP, PAY, WMS, CRM)
+    - Data Stream UAT   : logs-oracle.log4plsql-uat  (RPT, ARCH)
   Vector API (tap/top)  : http://localhost:${VECTOR_API_PORT:-8686}/health
-  Logstash Monitoring   : http://localhost:${LOGSTASH_API_PORT:-9600}/_node/stats/pipelines
-  Oracle DB (FREEPDB1)  : localhost:${ORACLE_PORT:-1521}/FREEPDB1
+  Logstash Tier 1 API   : http://localhost:${LOGSTASH_TIER1_API_PORT:-9601}/_node/stats/pipelines
+  Logstash Tier 2 API   : http://localhost:${LOGSTASH_TIER2_API_PORT:-9602}/_node/stats/pipelines
+  Oracle DB (6 PDBs)    : localhost:${ORACLE_PORT:-1521}/<PDB_NAME>
 
   Przydatne komendy (wszystko działa w kontenerach):
-    ./scripts/verify_pipeline.sh                  # Weryfikacja E2E przepływu
+    ./scripts/verify_pipeline.sh                  # Weryfikacja E2E (6 PDB, 2 Logstashe, 2 Data Streamy)
+    ./scripts/simulate_db_outage.sh               # Test awarii 1 bazy (izolacja i auto-odzyskiwanie)
     ./scripts/test_vrl.sh                         # Testy jednostkowe parsera VRL
     docker compose exec vector vector top         # Metryki Vectora na żywo
     docker compose exec vector vector tap         # Strumień sparsowanych zdarzeń na żywo
-    docker compose logs -f log-generator          # Podgląd ciągłego generatora logów
-    docker compose exec log-generator python /app/generator.py --burst 500
+    docker compose exec log-generator python /app/generator.py --burst 2000 --db PDB_ERP_PROD
     ./stop.sh                                     # Zatrzymanie (z zachowaniem danych)
     ./stop.sh --clean                             # Zatrzymanie i usunięcie danych/wolumenów
 ===============================================================================

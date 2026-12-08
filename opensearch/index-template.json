@@ -29,6 +29,9 @@
         "oracle": {
           "properties": {
             "tlog_id": { "type": "long" },
+            "source_db": { "type": "keyword" },
+            "env": { "type": "keyword" },
+            "tier": { "type": "keyword" },
             "user": { "type": "keyword" },
             "source_system": { "type": "keyword" },
             "source_table": { "type": "keyword" },
@@ -50,6 +53,7 @@
         "pipeline": {
           "properties": {
             "collector": { "type": "keyword" },
+            "collector_instance": { "type": "keyword" },
             "aggregator": { "type": "keyword" }
           }
         }
@@ -57,6 +61,6 @@
     }
   },
   "_meta": {
-    "description": "Index template for Oracle log4plsql OpenSearch Data Streams"
+    "description": "Index template for multi-DB Oracle log4plsql OpenSearch Data Streams (prod + uat)"
   }
 }

@@ -20,11 +20,16 @@ transforms:
     inputs:
       - logstash_http
     source: |
-      # 1. Identyfikator i metadane źródła Oracle
+      # 1. Identyfikator bazy, środowiska i metadane źródła Oracle
       tlog_id, err = to_int(.id)
       if err != null {
         tlog_id = 0
       }
+
+      source_db = upcase(strip_whitespace(string(.source_db) ?? "UNKNOWN_DB"))
+      source_env = downcase(strip_whitespace(string(.source_env) ?? "lab"))
+      source_tier = downcase(strip_whitespace(string(.source_tier) ?? "tier1"))
+      collector_instance = strip_whitespace(string(.collector_instance) ?? "logstash")
 
       llevel_num, err = to_int(.llevel)
       if err != null {
@@ -181,10 +186,11 @@ transforms:
       }
 
       # 8. Zbudowanie docelowego, znormalizowanego dokumentu
+      # Unikalny doc_id zawiera nazwę bazy (brak kolizji ID między bazami z własnymi sekwencjami SQ_STLOG!)
       doc = {
         "@timestamp": event_ts,
         "ingested_at": now(),
-        "doc_id": "tlog-" + to_string(tlog_id),
+        "doc_id": source_db + "-tlog-" + to_string(tlog_id),
         "message": summary_message,
         "raw_message": clean_text,
         "parse_format": parse_format,
@@ -195,6 +201,9 @@ transforms:
         },
         "oracle": {
           "tlog_id": tlog_id,
+          "source_db": source_db,
+          "env": source_env,
+          "tier": source_tier,
           "user": string(.luser) ?? "UNKNOWN",
           "source_system": string(.source_system) ?? "oracle-free-23",
           "source_table": string(.source_table) ?? "LOG4PLSQL.TLOG",
@@ -209,6 +218,7 @@ transforms:
         },
         "pipeline": {
           "collector": string(.ingested_by) ?? "logstash-jdbc",
+          "collector_instance": collector_instance,
           "aggregator": "vector"
         }
       }
@@ -248,7 +258,7 @@ sinks:
     data_stream:
       type: logs
       dataset: oracle.log4plsql
-      namespace: lab
+      namespace: "{{ oracle.env }}"
       auto_routing: false
     batch:
       max_events: 500
@@ -287,6 +297,10 @@ tests:
         type: log
         log_fields:
           id: 101
+          source_db: "PDB_ERP_PROD"
+          source_env: "prod"
+          source_tier: "tier1"
+          collector_instance: "logstash-tier1"
           ldate_iso: "2026-12-08 19:15:30"
           lhsecs: 45
           llevel: 50
@@ -299,7 +313,10 @@ tests:
         conditions:
           - type: vrl
             source: |
-              assert_eq!(.doc_id, "tlog-101")
+              assert_eq!(.doc_id, "PDB_ERP_PROD-tlog-101")
+              assert_eq!(.oracle.source_db, "PDB_ERP_PROD")
+              assert_eq!(.oracle.env, "prod")
+              assert_eq!(.pipeline.collector_instance, "logstash-tier1")
               assert_eq!(to_string!(."@timestamp"), "2026-12-08T19:15:30.450Z")
               assert_eq!(.log.level, "INFO")
               assert_eq!(.parse_format, "key_value")

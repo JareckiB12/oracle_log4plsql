@@ -9,52 +9,67 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
 ## Architektura
 
 ```text
-┌───────────────────┐     PLOG.*      ┌───────────────────────┐
-│  log-generator    │ ──────────────► │  Oracle 23ai Free     │
-│  (Python/oracledb)│   ciągły ruch   │  LOG4PLSQL.TLOG       │
-└───────────────────┘                 │  LOG4PLSQL.TLOGLEVEL  │
-                                      └──────────┬────────────┘
-                                                 │ JDBC polling (ojdbc11)
-                                                 │ WHERE ID > :sql_last_value
-                                                 ▼
-                                      ┌───────────────────────┐
-                                      │  Logstash 9.5.7       │
-                                      │  (ekstraktor JDBC)    │
-                                      └──────────┬────────────┘
-                                                 │ HTTP POST (json_batch)
-                                                 │ :8080/oracle/log4plsql
-                                                 ▼
-                                      ┌───────────────────────┐
-                                      │  Vector 0.63.0        │
-                                      │  (agregator parsujący)│
-                                      │  - VRL: @timestamp    │
-                                      │  - VRL: ORA-* / JSON  │
-                                      │  - VRL: key=value/PII │
-                                      │  - Route: errors      │
-                                      └──┬──────────────────┬─┘
-                                         │                  │
-                         Data Stream     ▼                  ▼  NDJSON
-                              ┌───────────────────┐  ┌─────────────────────┐
-                              │  OpenSearch 3.10.1│  │ ./output/*.ndjson   │
-                              │  logs-oracle...   │  └─────────────────────┘
-                              └─────────┬─────────┘
-                                        │
-                                        ▼
-                              ┌───────────────────┐
-                              │ OpenSearch        │
-                              │ Dashboards (:5601)│
-                              └───────────────────┘
+┌───────────────────┐   6 wątków    ┌─────────────────────────────────────────┐
+│  log-generator    │ ────────────► │  Oracle 23ai Free — 6 niezależnych PDB  │
+│  (Python/oracledb)│  różne EPS    │  • Tier 1: PDB_ERP_PROD, PDB_PAY_PROD   │
+└───────────────────┘               │  • Tier 2: PDB_WMS_PROD, PDB_CRM_PROD   │
+                                    │  • Tier 3: PDB_RPT_UAT,  PDB_ARCH_UAT   │
+                                    └──────────┬───────────────────┬──────────┘
+                                               │ kursor bez OFFSET │ kursor bez OFFSET
+                                               │ + FETCH FIRST     │ + jitter (+0/2/4/6s)
+                                               ▼                   ▼
+                                  ┌────────────────────┐ ┌────────────────────┐
+                                  │  logstash-tier1    │ │  logstash-tier2    │
+                                  │  (2 dedykowane     │ │  (1 wspólny        │
+                                  │   pipeline'y, :9601│ │   pipeline, :9602) │
+                                  └─────────┬──────────┘ └─────────┬──────────┘
+                                            │  HTTP POST json_batch │
+                                            │  + gzip (:8080)       │
+                                            └──────────┬────────────┘
+                                                       ▼
+                                          ┌──────────────────────────┐
+                                          │  Vector 0.63.0           │
+                                          │  (agregator parsujący)   │
+                                          │  - VRL: @timestamp/ORA-* │
+                                          │  - doc_id: <DB>-tlog-<ID>│
+                                          │  - Routing Data Streamów │
+                                          └────┬────────────────┬────┘
+                                               │                │
+                    Data Streams (prod + uat)  ▼                ▼  NDJSON
+                            ┌───────────────────────────┐  ┌─────────────────────┐
+                            │  OpenSearch 3.10.1        │  │ ./output/*.ndjson   │
+                            │  logs-oracle.log4plsql-*  │  └─────────────────────┘
+                            └─────────────┬─────────────┘
+                                          ▼
+                            ┌───────────────────────────┐
+                            │  OpenSearch Dashboards    │
+                            │  http://localhost:5601    │
+                            └───────────────────────────┘
 ```
+
+### Topologia 6 baz Oracle (PDB) i podział na 2 instancje Logstasha
+
+Definicja całej floty znajduje się w centralnym inwentarzu [`inventory/databases.json`](inventory/databases.json), z którego [`scripts/render_configs.py`](scripts/render_configs.py) automatycznie generuje konfiguracje obu instancji Logstasha:
+
+| Baza (PDB) | Środowisko | Tier | Docelowe EPS | Logstash | Tryb pipeline'u | Jitter (`schedule`) | Data Stream w OpenSearch |
+|---|---|---|---|---|---|---|---|
+| `PDB_ERP_PROD` | `prod` | Tier 1 | ~10 EPS | `logstash-tier1` | dedykowany (`pdb_erp_prod`) | co 3 s (`+0s`) | `logs-oracle.log4plsql-prod` |
+| `PDB_PAY_PROD` | `prod` | Tier 1 | ~8 EPS | `logstash-tier1` | dedykowany (`pdb_pay_prod`) | co 3 s (`+1s`) | `logs-oracle.log4plsql-prod` |
+| `PDB_WMS_PROD` | `prod` | Tier 2 | ~3 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+0s`) | `logs-oracle.log4plsql-prod` |
+| `PDB_CRM_PROD` | `prod` | Tier 2 | ~2 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+2s`) | `logs-oracle.log4plsql-prod` |
+| `PDB_RPT_UAT` | `uat` | Tier 3 | ~0.8 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+4s`) | `logs-oracle.log4plsql-uat` |
+| `PDB_ARCH_UAT` | `uat` | Tier 3 | ~0.4 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+6s`) | `logs-oracle.log4plsql-uat` |
 
 ### Kontenery w labie
 | Usługa | Obraz | Rola |
 |---|---|---|
-| `oracle` | `gvenzl/oracle-free:23-slim-faststart` | Baza Oracle 23ai z wiernym schematem `log4plsql` (`TLOG`, `TLOGLEVEL`, `SQ_STLOG`, pakiet `PLOG`) i kontem read-only `LOGSTASH_RO`. |
-| `log-generator` | `python:3.12-slim` + `oracledb` | Ciągłe zasilanie `TLOG` przez wywołania `LOG4PLSQL.PLOG.*` (różne formaty wpisów i poziomy logów). |
-| `logstash` | `logstash:9.5.7` + `ojdbc11` | Przyrostowe pobieranie rekordów przez `logstash-input-jdbc` (z trwałym plikiem stanu na wolumenie) i wysyłka do Vectora. |
-| `vector` | `timberio/vector:0.63.0-alpine` | Agregator parsujący: normalizacja, parsowanie błędów `ORA-*`/JSON/`key=value`, maskowanie PII, routing i wysyłka do OpenSearch oraz plików NDJSON. |
-| `opensearch` | `opensearchproject/opensearch:3.10.1` | Magazyn i wyszukiwarka sparsowanych logów zapisywanych w Data Stream `logs-oracle.log4plsql-lab` (backing indices `.ds-logs-oracle.log4plsql-lab-*`). |
-| `opensearch-init` | `opensearchproject/opensearch:3.10.1` | Jednorazowy kontener inicjalizujący Index Template (`opensearch/index-template.json`) oraz Data Stream `logs-oracle.log4plsql-lab` przed startem Vectora. |
+| `oracle` | `gvenzl/oracle-free:23-slim-faststart` | 1 kontener CDB hostujący **6 w pełni niezależnych baz PDB** — każda z własną tabelą `TLOG`, `TLOGLEVEL`, sekwencją `SQ_STLOG` od `1`, pakietem `PLOG` i kontem read-only `LOGSTASH_RO`. |
+| `log-generator` | `python:3.12-slim` + `oracledb` | Wielowątkowy generator (po 1 wątku na każdą PDB z `inventory/databases.json`), symulujący różne tempo EPS oraz odporny na okna serwisowe wybranych baz. |
+| `logstash-tier1` | `logstash:9.5.7` + `ojdbc11` | Instancja Tier 1 (port API `9601`): 2 dedykowane pipeline'y dla najcięższych baz `prod`, kursor bez `OFFSET`, `FETCH FIRST 50000`, bufor 2 s na `COMMIT`, `http_compression => true`. |
+| `logstash-tier2` | `logstash:9.5.7` + `ojdbc11` | Instancja Tier 2/3 (port API `9602`): 1 wspólny pipeline z 4 blokami `jdbc` (jitter, krótkie timeouty `CONNECT_TIMEOUT=5`, osobne pliki stanu). |
+| `vector` | `timberio/vector:0.63.0-alpine` | Agregator parsujący: normalizacja, unikalny `doc_id = <DB>-tlog-<ID>`, parsowanie `ORA-*`/JSON/`key=value`, maskowanie PII, dynamiczny routing do Data Streamów `prod`/`uat` oraz plików NDJSON. |
+| `opensearch` | `opensearchproject/opensearch:3.10.1` | Magazyn i wyszukiwarka sparsowanych logów w 2 Data Streamach (`logs-oracle.log4plsql-prod` i `logs-oracle.log4plsql-uat`). |
+| `opensearch-init` | `opensearchproject/opensearch:3.10.1` | Jednorazowy kontener inicjalizujący Index Template (`opensearch/index-template.json`) oraz oba Data Streamy przed startem Vectora. |
 | `opensearch-dashboards` | `opensearchproject/opensearch-dashboards:3.10.0` | Interfejs WWW (`http://localhost:5601`) do eksploracji, filtrowania i wizualizacji logów. |
 
 ---
@@ -75,7 +90,7 @@ W labie zastosowano **HTTP (`http` output z `json_batch` → Vector `http_server
 ## Wymagania
 
 * **Docker** + **Docker Compose v2** (`docker compose`)
-* Ok. **5–6 GB wolnej pamięci RAM** (Oracle ~1.5–2 GB, OpenSearch + Dashboards ~1.5 GB, Logstash ~0.8 GB, Vector + generator ~0.2 GB)
+* Ok. **5.5–6.5 GB wolnej pamięci RAM** (Oracle z 6 PDB ~2 GB, OpenSearch + Dashboards ~1.3 GB, 2x Logstash ~1.8 GB, Vector + generator ~0.1 GB) oraz ok. **4–5 GB wolnego miejsca na dysku** na pliki danych 6 PDB.
 * Dostęp do internetu przy pierwszym uruchomieniu (pobranie obrazów Docker, sterownika `ojdbc11` i pakietu Python `oracledb` wewnątrz builda)
 
 ---
@@ -88,9 +103,9 @@ W labie zastosowano **HTTP (`http` output z `json_batch` → Vector `http_server
 ```
 Skrypt automatycznie:
 1. Utworzy plik `.env` na bazie `.env.example` (jeśli jeszcze nie istnieje).
-2. Zbuduje obrazy `logstash` (z `ojdbc11`) oraz `log-generator`.
-3. Uruchomi wszystkie 6 kontenerów i poczeka na ich healthchecki.
-4. Utworzy w OpenSearch Index Template + Data Stream `logs-oracle.log4plsql-lab` (poprzez `opensearch-init`) oraz gotowy **Index Pattern** `logs-oracle.log4plsql-*` w OpenSearch Dashboards z polem czasu `@timestamp`.
+2. Wygeneruje w kontenerze `python:3.12-slim` pliki konfiguracji obu Logstashy (`logstash/generated/tier1` i `tier2`) z `inventory/databases.json`.
+3. Zbuduje obrazy `logstash` (z `ojdbc11`) oraz `log-generator`, uruchomi cały stack (Oracle z 6 PDB, `logstash-tier1`, `logstash-tier2`, `vector`, `opensearch`, `opensearch-init`, `opensearch-dashboards`, `log-generator`) i poczeka na healthchecki.
+4. Utworzy w OpenSearch Index Template + 2 Data Streamy (`logs-oracle.log4plsql-prod` i `logs-oracle.log4plsql-uat`) oraz gotowy **Index Pattern** `logs-oracle.log4plsql-*` w OpenSearch Dashboards.
 
 > Pierwsze uruchomienie trwa ok. 2–4 minuty (pobranie obrazów + inicjalizacja bazy Oracle). Kolejne starty zajmują ok. 30–60 s.
 
@@ -125,6 +140,9 @@ Sprawdza liczbę rekordów w Oracle `TLOG`, aktualny stan `:sql_last_value` w Lo
 1. Otwórz w przeglądarce: **http://localhost:5601/app/discover**
 2. Wybierz wzorzec indeksu `logs-oracle.log4plsql-*` (utworzony automatycznie przez `./start.sh`).
 3. Przykładowe filtry DQL w pasku wyszukiwania:
+   * Konkretna baza PDB: `oracle.source_db: "PDB_ERP_PROD"`
+   * Tylko ruch z wybranej instancji Logstasha: `pipeline.collector_instance: "logstash-tier1"`
+   * Tylko środowisko UAT (osobny Data Stream): `oracle.env: "uat"`
    * Tylko błędy Oracle: `oracle.error_code: *`
    * Konkretny kod błędu: `oracle.error_code: "ORA-00001"`
    * Zdarzenia z zanonimizowanym adresem e-mail: `pii_redacted: true`
@@ -151,25 +169,26 @@ tail -f output/errors.ndjson
 ```
 
 ### Sterowanie ciągłym generatorem logów
-Generator domyślnie wstawia **3 rekordy co 2 sekundy** (konfigurowalne w `.env`: `GENERATOR_INTERVAL_SEC`, `GENERATOR_BATCH_SIZE`).
+Generator uruchamia **6 niezależnych wątków** (po jednym na każdą bazę PDB z `inventory/databases.json` o zróżnicowanym EPS). Globalny mnożnik tempa ustawisz w `.env` (`GENERATOR_PACE_MULTIPLIER`).
 
 ```bash
 # Podgląd logów generatora
 docker compose logs -f log-generator
 
-# Wstrzymanie ciągłego zasilania (np. do spokojnej analizy danych)
+# Wstrzymanie / wznowienie ciągłego zasilania
 docker compose stop log-generator
-
-# Wznowienie ciągłego zasilania
 docker compose start log-generator
 
-# Jednorazowy burst (np. 1000 rekordów naraz do testu stronicowania JDBC i wydajności Vectora)
-docker compose exec log-generator python /app/generator.py --burst 1000
+# Jednorazowy burst na konkretną bazę (np. 2000 rekordów do PDB_ERP_PROD)
+docker compose exec log-generator python /app/generator.py --burst 2000 --db PDB_ERP_PROD
+
+# Jednorazowy burst rozłożony po równo na wszystkie 6 baz
+docker compose exec log-generator python /app/generator.py --burst 1200
 ```
 
-### Ręczne wstawienie własnego rekordu do `TLOG` przez `PLOG`
+### Ręczne wstawienie własnego rekordu do wybranej PDB przez `PLOG`
 ```bash
-docker compose exec -T oracle sqlplus -s LOG4PLSQL/Log4PlsqlPass123@//localhost:1521/FREEPDB1 <<'EOF'
+docker compose exec -T oracle sqlplus -s LOG4PLSQL/Log4PlsqlPass123@//localhost:1521/PDB_ERP_PROD <<'EOF'
 BEGIN
   LOG4PLSQL.PLOG.ERROR(
     'ERP.TEST.PKG_MANUAL.CHECK',
@@ -199,7 +218,7 @@ Logstash wykonuje wyłącznie lekki `SELECT` z `TLOG` + `LEFT JOIN TLOGLEVEL` or
    * Osadzony JSON (np. `Payment gateway response: {...}`) → obiekt `parsed.*` i czyste `message`.
    * Pary `key=value` (w tym polskie znaki UTF-8) → obiekt `parsed.*` z automatyczną konwersją metryk (`duration_ms`, `elapsed_ms`, `latency_ms`, `amount`, itp.) na typy liczbowe.
 5. **Redakcja PII**: automatyczne maskowanie adresów e-mail (`[REDACTED_EMAIL]`) z flagą `pii_redacted: true`.
-6. **Zapis do OpenSearch Data Stream (`mode: data_stream`)**: Vector wysyła zdarzenia akcją `create` (append-only) do Data Stream **`logs-oracle.log4plsql-lab`** (`type: logs`, `dataset: oracle.log4plsql`, `namespace: lab`). Szablon [opensearch/index-template.json](opensearch/index-template.json) wymusza jawne typy pól (`@timestamp`, `keyword`, `long`, `boolean`) i tworzy indeksy bazowe `.ds-logs-oracle.log4plsql-lab-000001`. Pole `doc_id` (`tlog-<ID>`) jest zachowywane w dokumencie do śledzenia i wykrywania ewentualnych duplikatów.
+6. **Zapis do OpenSearch Data Streams (`mode: data_stream`)**: Vector wysyła zdarzenia akcją `create` (append-only) z dynamicznym routingiem `namespace: "{{ oracle.env }}"` do **`logs-oracle.log4plsql-prod`** i **`logs-oracle.log4plsql-uat`**. Szablon [opensearch/index-template.json](opensearch/index-template.json) wymusza jawne typy pól (`@timestamp`, `keyword`, `long`, `boolean`), a pole `doc_id` (`<SOURCE_DB>-tlog-<ID>`) gwarantuje jednoznaczną identyfikację bez kolizji między bazami.
 7. **Routing**: strumień błędów (`ERROR` / `FATAL`) kierowany osobno do `output/errors.ndjson` i na konsolę kontenera `vector`.
 
 ### Testy jednostkowe reguł VRL
@@ -218,48 +237,63 @@ docker compose restart vector
 
 Lab zapisuje zdarzenia do natywnego **Data Streamu** OpenSearch zamiast do zwykłych indeksów dziennych:
 
-* **Konwencja nazewnictwa**: `<type>-<dataset>-<namespace>` → **`logs-oracle.log4plsql-lab`** (konfigurowana w `vector/vector.yaml` w bloku `sinks.opensearch_all` z `mode: data_stream`).
-* **Index Template (`opensearch/index-template.json`)**: dopasowany wzorcem `logs-oracle.log4plsql-*`, z blokiem `"data_stream": { "timestamp_field": { "name": "@timestamp" } }` oraz jawnym mapowaniem pól (`@timestamp` jako `date`, `log.level`/`parse_format`/`oracle.error_code`/`app.*` jako `keyword`, `oracle.tlog_id` jako `long`).
-* **Kolejność inicjalizacji (`opensearch-init`)**: jednorazowy kontener `opensearch-init` wgrywa szablon i tworzy Data Stream **zanim** wystartuje Vector (`condition: service_completed_successfully`). Gwarantuje to, że OpenSearch nie utworzy zwykłego indeksu przez auto-creation.
-* **Indeksy bazowe i rollover**: dokumenty trafiają do ukrytych indeksów bazowych `.ds-logs-oracle.log4plsql-lab-000001`, `.ds-logs-oracle.log4plsql-lab-000002` itd. Na produkcji rollover i retencję kontroluje polityka **ISM (Index State Management)**.
-* **Dynamiczny routing przy wielu środowiskach/bazach**: w `vector/vector.yaml` można włączyć `auto_routing: true` lub użyć szablonu np. `namespace: "{{ oracle.env }}"`, aby rozdzielać strumienie na `logs-oracle.log4plsql-prod`, `logs-oracle.log4plsql-uat` itp. przy jednym wspólnym szablonie `logs-oracle.log4plsql-*`.
-* **Semantyka append-only (`create`)**: Data Streamy przyjmują wyłącznie operacje `create` (nie nadpisują istniejących dokumentów po `_id`). Dlatego o brak duplikatów dba trwały stan Logstasha (`last_run_metadata_path`), a pole `doc_id` (`tlog-<ID>`) zapisywane w dokumencie ułatwia audyt i ewentualną deduplikację analityczną.
+* **Konwencja nazewnictwa i dynamiczny routing**: `<type>-<dataset>-<namespace>` z `namespace: "{{ oracle.env }}"` → automatyczny podział na **`logs-oracle.log4plsql-prod`** (4 bazy `prod`) oraz **`logs-oracle.log4plsql-uat`** (2 bazy `uat`) w `vector/vector.yaml` (`mode: data_stream`).
+* **Index Template (`opensearch/index-template.json`)**: dopasowany wzorcem `logs-oracle.log4plsql-*`, z blokiem `"data_stream": { "timestamp_field": { "name": "@timestamp" } }` oraz jawnym mapowaniem pól (`@timestamp` jako `date`, `oracle.source_db`/`oracle.env`/`pipeline.collector_instance`/`log.level`/`parse_format` jako `keyword`, `oracle.tlog_id` jako `long`).
+* **Kolejność inicjalizacji (`opensearch-init`)**: jednorazowy kontener `opensearch-init` wgrywa szablon i tworzy oba Data Streamy **zanim** wystartuje Vector (`condition: service_completed_successfully`). Gwarantuje to, że OpenSearch nie utworzy zwykłego indeksu przez auto-creation.
+* **Indeksy bazowe i rollover**: dokumenty trafiają do ukrytych indeksów bazowych `.ds-logs-oracle.log4plsql-prod-000001` oraz `.ds-logs-oracle.log4plsql-uat-000001`. Na produkcji rollover i retencję kontroluje polityka **ISM (Index State Management)**.
+* **Semantyka append-only (`create`) i brak kolizji `doc_id`**: wszystkie 6 baz PDB ma własne sekwencje `SQ_STLOG` od `1`, więc Vector buduje unikalne `doc_id = <SOURCE_DB>-tlog-<ID>` (np. `PDB_ERP_PROD-tlog-42`, `PDB_PAY_PROD-tlog-42`), a o brak duplikatów dba osobny plik stanu `last_run_<db>.yml` dla każdej bazy.
+
+---
+
+## Scheduling pipeline'ów w Logstashu
+
+Scheduling jest realizowany **wewnątrz pluginu `logstash-input-jdbc`** za pomocą wbudowanego **Rufus-schedulera** (6-polowy cron z sekundami na pierwszej pozycji: `sekunda minuta godzina dzień miesiąc dzień_tygodnia`), bez użycia zewnętrznego crona w systemie:
+
+* **Źródło prawdy i generowanie**: harmonogramy każdej bazy zdefiniowano w [`inventory/databases.json`](inventory/databases.json), a [`scripts/render_configs.py`](scripts/render_configs.py) generuje na ich podstawie konfiguracje `logstash/generated/tier1` i `logstash/generated/tier2`.
+* **`logstash-tier1` (dedykowane pipeline'y)**: dwie niezależne konfiguracje w `pipelines.yml` (`pdb_erp_prod` i `pdb_pay_prod`), każda z własnym wątkiem inputu, kolejką i pulą workerów — polling co 3 s z przesunięciem `+0s` / `+1s`.
+* **`logstash-tier2` (wspólny pipeline)**: jeden pipeline `tier2_shared` zawierający 4 bloki `input { jdbc { ... } }`. Każdy blok `jdbc` uruchamia własną instancję `Rufus::Scheduler` we własnym wątku wejściowym — dzięki temu awaria lub timeout jednej bazy nie blokuje harmonogramu pozostałych baz w tym samym pipeline'ie.
+* **Brak nakładania się cykli (`overlap: false`)**: jeśli zapytanie dla danej bazy trwa dłużej niż interwał crona, Rufus-scheduler nie odpali drugiego równoległego cyklu — kolejny start nastąpi w najbliższym oknie po zakończeniu bieżącego.
+* **Jitter (przesunięcia sekundowe)**: jawne listy sekund (`0,8,16...`, `2,10,18...`, `4,12,20...`, `6,14,22...`) rozkładają zapytania w czasie, eliminując efekt *thundering herd*.
+* **Zapis stanu**: na końcu każdego udanego cyklu dany input zapisuje ostatnie `ID` w osobnym pliku `/usr/share/logstash/state/last_run_<db>.yml`.
+
+> **Wskazówka produkcyjna**: dla idealnie równych odstępów również na granicy minuty wybieraj interwały będące dzielnikami `60` (np. **5 s, 10 s, 15 s, 20 s lub 30 s**), a przy dużej flocie wyliczaj przesunięcie automatycznie w szablonie jako `offset = indeks_bazy % interwał`.
 
 ---
 
 ## Scenariusze testowe warte sprawdzenia
 
-### 1. Restart Logstasha bez duplikatów
+### 1. Symulacja awarii / okna serwisowego 1 bazy (izolacja i auto-odzyskiwanie)
 ```bash
-# Sprawdź bieżący stan
+./scripts/simulate_db_outage.sh
+```
+Zamyka jedną bazę (`PDB_ARCH_UAT`) w `logstash-tier2`, potwierdza że pozostałe 3 bazy we wspólnym pipeline'ie (`WMS`, `CRM`, `RPT`) oraz obie bazy z `logstash-tier1` nadal przesyłają logi bez przerwy (dzięki `CONNECT_TIMEOUT=5`), a następnie otwiera `PDB_ARCH_UAT` i weryfikuje jej automatyczny powrót.
+
+### 2. Restart jednej instancji Logstasha bez wpływu na drugą i bez duplikatów
+```bash
 ./scripts/verify_pipeline.sh
-# Zrestartuj Logstasha (w tle generator dalej dopisuje rekordy)
-docker compose restart logstash
-# Odczekaj ~15s i sprawdź ponownie — liczba dokumentów w OpenSearch powinna zgadzać się z MAX(ID)
+docker compose restart logstash-tier1
+# logstash-tier2 nadal pracuje bez przerwy, a tier1 wznawia od zapisanych last_run_*.yml
 ./scripts/verify_pipeline.sh
 ```
 
-### 2. Test dużego obciążenia (burst + `vector top`)
+### 3. Test dużego obciążenia (burst na Tier 1 + `vector top`)
 W jednym terminalu uruchom:
 ```bash
 docker compose exec vector vector top
 ```
-W drugim wrzuć 2000 rekordów do Oracle:
+W drugim wrzuć 2000 rekordów do `PDB_ERP_PROD`:
 ```bash
-docker compose exec log-generator python /app/generator.py --burst 2000
+docker compose exec log-generator python /app/generator.py --burst 2000 --db PDB_ERP_PROD
 ```
-Obserwuj stronicowanie po stronie Logstasha (`jdbc_page_size => 1000`) i przepływ paczek przez Vector do OpenSearch.
 
-### 3. Test rollover Data Streamu w OpenSearch
-Data Streamy w OpenSearch wspierają natywny rollover (automatycznie przez polityki ISM lub ręcznie przez API):
+### 4. Test rollover Data Streamu w OpenSearch
 ```bash
-# Sprawdź bieżące indeksy bazowe Data Streamu (np. .ds-logs-oracle.log4plsql-lab-000001)
-docker compose exec -T opensearch curl -sf "http://localhost:9200/_data_stream/logs-oracle.log4plsql-lab?pretty"
+# Sprawdź bieżące indeksy bazowe obu Data Streamów
+docker compose exec -T opensearch curl -sf "http://localhost:9200/_data_stream/logs-oracle.log4plsql-*?pretty"
 
-# Wykonaj ręczny rollover (powstanie nowy indeks zapisu ...-000002)
-docker compose exec -T opensearch curl -sf -X POST "http://localhost:9200/logs-oracle.log4plsql-lab/_rollover?pretty"
+# Wykonaj ręczny rollover dla prod (powstanie nowy indeks zapisu .ds-logs-oracle.log4plsql-prod-000002)
+docker compose exec -T opensearch curl -sf -X POST "http://localhost:9200/logs-oracle.log4plsql-prod/_rollover?pretty"
 ```
-> **Uwaga o semantyce Data Stream (append-only):** Data Streamy akceptują wyłącznie operacje `create` (nie nadpisują dokumentów po `_id` jak zwykłe indeksy), dlatego przy ponownym zaczytaniu tych samych rekordów z `TLOG` warto polegać na trwałym stanie Logstasha (`last_run_metadata_path`) oraz zachowanym polu `doc_id` (`tlog-<ID>`) do ewentualnej deduplikacji analitycznej.
 
 ---
 
