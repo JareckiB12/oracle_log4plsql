@@ -1,0 +1,379 @@
+# =============================================================================
+# Vector — Agregator parsujący dla logów Oracle log4plsql (z Logstash HTTP)
+# =============================================================================
+
+api:
+  enabled: true
+  address: "0.0.0.0:8687"
+
+sources:
+  logstash_http:
+    type: http_server
+    address: "0.0.0.0:8686"
+    path: "/oracle/log4plsql"
+    decoding:
+      codec: json
+
+transforms:
+  parse_log4plsql:
+    type: remap
+    inputs:
+      - logstash_http
+    source: |
+      # 1. Identyfikator i metadane źródła Oracle
+      tlog_id, err = to_int(.id)
+      if err != null {
+        tlog_id = 0
+      }
+
+      llevel_num, err = to_int(.llevel)
+      if err != null {
+        llevel_num = 50
+      }
+
+      lhsecs_num, err = to_int(.lhsecs)
+      if err != null {
+        lhsecs_num = 0
+      }
+
+      # 2. Mapowanie poziomu log4plsql (10..70) na standardowy poziom
+      severity = if llevel_num == 10 {
+        "OFF"
+      } else if llevel_num == 20 {
+        "FATAL"
+      } else if llevel_num == 30 {
+        "ERROR"
+      } else if llevel_num == 40 {
+        "WARN"
+      } else if llevel_num == 50 {
+        "INFO"
+      } else if llevel_num == 60 {
+        "DEBUG"
+      } else if llevel_num == 70 {
+        "ALL"
+      } else {
+        upcase(string(.llevel_code) ?? "UNKNOWN")
+      }
+
+      # 3. Złożenie precyzyjnego timestampu: LDATE (1s) + LHSECS (setne sekundy)
+      # Obsługuje zarówno zakres 0..99, jak i surowe wartości z DBMS_UTILITY.GET_TIME
+      hsec_part = mod(abs(lhsecs_num), 100)
+      ms_num = hsec_part * 10
+      ms_str = if ms_num < 10 {
+        "00" + to_string(ms_num)
+      } else if ms_num < 100 {
+        "0" + to_string(ms_num)
+      } else {
+        to_string(ms_num)
+      }
+
+      ldate_str = string(.ldate_iso) ?? ""
+      ts_candidate = ldate_str + "." + ms_str + "Z"
+      parsed_ts, ts_err = parse_timestamp(ts_candidate, format: "%+")
+      event_ts = if ts_err == null { parsed_ts } else { now() }
+
+      # 4. Rozbicie hierarchii LSECTION (np. ERP.ORDERS.PKG_ORDER_PROC.CREATE_ORDER)
+      section_raw = strip_whitespace(string(.lsection) ?? "")
+      section_parts = split(section_raw, ".")
+      app_domain = string(section_parts[0]) ?? null
+      app_module = string(section_parts[1]) ?? null
+      app_package = string(section_parts[2]) ?? null
+      app_procedure = string(section_parts[3]) ?? null
+
+      # 5. Czyszczenie i redakcja danych wrażliwych (e-mail) w LTEXTE
+      raw_text = string(.ltexte) ?? ""
+      email_pattern = r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+      pii_redacted = match(raw_text, email_pattern)
+      clean_text = replace(raw_text, email_pattern, "[REDACTED_EMAIL]")
+
+      # 6. Parsowanie treści LTEXTE: błędy ORA-*/stack trace, osadzony JSON lub key=value
+      parse_format = "plain"
+      parsed_fields = {}
+      ora_error_code = null
+      ora_error_message = null
+      ora_stack_trace = []
+      summary_message = clean_text
+
+      # 6a. Wykrywanie wieloliniowych błędów Oracle (ORA-xxxxx / PLS-xxxxx)
+      ora_match, ora_err = parse_regex(clean_text, r'(?s)^(?P<code>(?:ORA|PLS)-\d{5}):\s*(?P<first_msg>[^\n]+)(?:\n(?P<rest>.*))?$')
+      if ora_err == null {
+        parse_format = "oracle_error"
+        ora_error_code = ora_match.code
+        ora_error_message = strip_whitespace(string!(ora_match.first_msg))
+        summary_message = ora_error_code + ": " + ora_error_message
+
+        rest_text = string(ora_match.rest) ?? ""
+        if rest_text != "" {
+          lines = split(rest_text, "\n")
+          for_each(lines) -> |_i, line| {
+            trimmed = strip_whitespace(string(line))
+            if starts_with(trimmed, "ORA-06512:") {
+              ora_stack_trace = push(ora_stack_trace, trimmed)
+            } else if starts_with(trimmed, "context:") {
+              ctx_body = strip_whitespace(replace(trimmed, r'^context:\s*', ""))
+              kv_ctx, kv_err = parse_key_value(ctx_body, key_value_delimiter: "=", field_delimiter: " ")
+              if kv_err == null {
+                parsed_fields = merge(parsed_fields, kv_ctx)
+              }
+            }
+          }
+        }
+      } else {
+        # 6b. Wykrywanie osadzonego JSON-a ("Prefix: {...}")
+        json_match, j_err = parse_regex(clean_text, r'^(?P<prefix>[^{]+?):\s*(?P<json_body>\{.*\})$')
+        if j_err == null {
+          json_obj, pj_err = parse_json(string!(json_match.json_body))
+          if pj_err == null && is_object(json_obj) {
+            parse_format = "embedded_json"
+            summary_message = strip_whitespace(string!(json_match.prefix))
+            parsed_fields = json_obj
+          }
+        }
+
+        # 6c. Wykrywanie par key=value w treści komunikatu
+        if parse_format == "plain" && contains(clean_text, "=") {
+          kv_tokens = []
+          prefix_tokens = []
+          words = split(clean_text, " ")
+          for_each(words) -> |_i, w| {
+            word = string(w)
+            if contains(word, "=") && !starts_with(word, "=") && !ends_with(word, "=") {
+              kv_tokens = push(kv_tokens, word)
+            } else if length(kv_tokens) == 0 {
+              prefix_tokens = push(prefix_tokens, word)
+            }
+          }
+          if length(kv_tokens) > 0 {
+            kv_joined = join!(kv_tokens, " ")
+            kv_obj, kv_err = parse_key_value(kv_joined, key_value_delimiter: "=", field_delimiter: " ")
+            if kv_err == null && is_object(kv_obj) {
+              parse_format = "key_value"
+              parsed_fields = kv_obj
+              if length(prefix_tokens) > 0 {
+                summary_message = replace(join!(prefix_tokens, " "), r':$', "")
+              }
+            }
+          }
+        }
+      }
+
+      # 7. Konwersja popularnych metryk liczbowych w parsed.* dla wykresów w OpenSearch
+      numeric_int_keys = ["duration_ms", "elapsed_ms", "latency_ms", "czas_ms", "qty", "remaining", "requested_qty", "rows_scanned", "threshold_ms", "attempt", "max_attempts", "http_status", "customer_id"]
+      for_each(numeric_int_keys) -> |_i, k| {
+        val = get(parsed_fields, [k]) ?? null
+        if is_string(val) {
+          num, n_err = parse_int(val)
+          if n_err == null {
+            parsed_fields = set!(parsed_fields, [k], num)
+          }
+        }
+      }
+
+      numeric_float_keys = ["amount", "weight_kg"]
+      for_each(numeric_float_keys) -> |_i, k| {
+        val = get(parsed_fields, [k]) ?? null
+        if is_string(val) {
+          fnum, f_err = parse_float(val)
+          if f_err == null {
+            parsed_fields = set!(parsed_fields, [k], fnum)
+          }
+        }
+      }
+
+      # 8. Zbudowanie docelowego, znormalizowanego dokumentu
+      doc = {
+        "@timestamp": event_ts,
+        "ingested_at": now(),
+        "doc_id": "tlog-" + to_string(tlog_id),
+        "message": summary_message,
+        "raw_message": clean_text,
+        "parse_format": parse_format,
+        "pii_redacted": pii_redacted,
+        "log": {
+          "level": severity,
+          "level_num": llevel_num
+        },
+        "oracle": {
+          "tlog_id": tlog_id,
+          "user": string(.luser) ?? "UNKNOWN",
+          "source_system": string(.source_system) ?? "oracle-free-23",
+          "source_table": string(.source_table) ?? "LOG4PLSQL.TLOG",
+          "lhsecs": lhsecs_num
+        },
+        "app": {
+          "section": section_raw,
+          "domain": app_domain,
+          "module": app_module,
+          "package": app_package,
+          "procedure": app_procedure
+        },
+        "pipeline": {
+          "collector": string(.ingested_by) ?? "logstash-jdbc",
+          "aggregator": "vector"
+        }
+      }
+
+      if ora_error_code != null {
+        doc.oracle.error_code = ora_error_code
+        doc.oracle.error_message = ora_error_message
+      }
+      if length(ora_stack_trace) > 0 {
+        doc.oracle.stack_trace = ora_stack_trace
+      }
+      if is_object(parsed_fields) {
+        pf_keys = keys!(parsed_fields)
+        if length(pf_keys) > 0 {
+          doc.parsed = parsed_fields
+        }
+      }
+
+      . = doc
+
+  route_by_severity:
+    type: route
+    inputs:
+      - parse_log4plsql
+    route:
+      errors: '.log.level == "ERROR" || .log.level == "FATAL"'
+
+sinks:
+  opensearch_all:
+    type: elasticsearch
+    inputs:
+      - parse_log4plsql
+    endpoints:
+      - "http://opensearch:9200"
+    api_version: v7
+    mode: bulk
+    id_key: doc_id
+    bulk:
+      index: "oracle-log4plsql-%Y.%m.%d"
+    batch:
+      max_events: 500
+      timeout_secs: 2
+
+  file_all:
+    type: file
+    inputs:
+      - parse_log4plsql
+    path: "/var/log/vector-output/parsed-logs.ndjson"
+    encoding:
+      codec: json
+
+  file_errors:
+    type: file
+    inputs:
+      - route_by_severity.errors
+    path: "/var/log/vector-output/errors.ndjson"
+    encoding:
+      codec: json
+
+  console_errors:
+    type: console
+    inputs:
+      - route_by_severity.errors
+    encoding:
+      codec: json
+
+# =============================================================================
+# Testy jednostkowe VRL (uruchamiane w kontenerze przez: vector test)
+# =============================================================================
+tests:
+  - name: parse_key_value_info_event
+    inputs:
+      - insert_at: parse_log4plsql
+        type: log
+        log_fields:
+          id: 101
+          ldate_iso: "2026-12-08T19:15:30"
+          lhsecs: 45
+          llevel: 50
+          llevel_code: "INFO"
+          lsection: "ERP.ORDERS.PKG_ORDER_PROC.CREATE_ORDER"
+          ltexte: "Order created order_id=ORD-12345 customer_id=501 amount=199.95 currency=PLN duration_ms=42"
+          luser: "APP_ORDERS"
+    outputs:
+      - extract_from: parse_log4plsql
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.doc_id, "tlog-101")
+              assert_eq!(.log.level, "INFO")
+              assert_eq!(.parse_format, "key_value")
+              assert_eq!(.app.domain, "ERP")
+              assert_eq!(.app.package, "PKG_ORDER_PROC")
+              assert_eq!(.parsed.order_id, "ORD-12345")
+              assert_eq!(.parsed.duration_ms, 42)
+              assert_eq!(.parsed.amount, 199.95)
+              assert_eq!(.pii_redacted, false)
+
+  - name: parse_embedded_json_with_pii_redaction
+    inputs:
+      - insert_at: parse_log4plsql
+        type: log
+        log_fields:
+          id: 102
+          ldate_iso: "2026-12-08T19:15:31"
+          lhsecs: 7
+          llevel: 50
+          lsection: "ERP.PAYMENTS.PKG_GATEWAY.AUTHORIZE"
+          ltexte: 'Payment gateway response: {"tx_id":"TX-991","provider":"PAYU","http_status":200,"latency_ms":134,"customer_email":"jan.kowalski@example.com"}'
+          luser: "APP_PAYMENTS"
+    outputs:
+      - extract_from: parse_log4plsql
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.parse_format, "embedded_json")
+              assert_eq!(.message, "Payment gateway response")
+              assert_eq!(.parsed.provider, "PAYU")
+              assert_eq!(.parsed.latency_ms, 134)
+              assert_eq!(.parsed.customer_email, "[REDACTED_EMAIL]")
+              assert_eq!(.pii_redacted, true)
+
+  - name: parse_multiline_oracle_error_and_route
+    inputs:
+      - insert_at: parse_log4plsql
+        type: log
+        log_fields:
+          id: 103
+          ldate_iso: "2026-12-08T19:15:32"
+          lhsecs: 88
+          llevel: 30
+          lsection: "ERP.ORDERS.PKG_ORDER_PROC.CREATE_ORDER"
+          ltexte: "ORA-00001: unique constraint (LOG4PLSQL.UK_ORDER_EXT_REF) violated\nORA-06512: at \"LOG4PLSQL.PKG_ORDER_PROC\", line 142\ncontext: order_id=ORD-555 customer_email=anna@firma.pl"
+          luser: "APP_ORDERS"
+    outputs:
+      - extract_from: route_by_severity.errors
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.log.level, "ERROR")
+              assert_eq!(.parse_format, "oracle_error")
+              assert_eq!(.oracle.error_code, "ORA-00001")
+              assert_eq!(length!(.oracle.stack_trace), 1)
+              assert_eq!(.parsed.order_id, "ORD-555")
+              assert_eq!(.parsed.customer_email, "[REDACTED_EMAIL]")
+              assert_eq!(.pii_redacted, true)
+
+  - name: parse_utf8_polish_debug_log
+    inputs:
+      - insert_at: parse_log4plsql
+        type: log
+        log_fields:
+          id: 104
+          ldate_iso: "2026-12-08T19:15:33"
+          lhsecs: 5
+          llevel: 60
+          lsection: "ERP.INVENTORY.PKG_STOCK.CHECK_AVAILABILITY"
+          ltexte: "Weryfikacja stanu magazynowego: magazyn=ŁÓDŹ-03 indeks=SKU-4412 dostępność=TAK czas_ms=7"
+          luser: "APP_WAREHOUSE"
+    outputs:
+      - extract_from: parse_log4plsql
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.log.level, "DEBUG")
+              assert_eq!(.parse_format, "key_value")
+              assert_eq!(.parsed.magazyn, "ŁÓDŹ-03")
+              assert_eq!(.parsed.czas_ms, 7)

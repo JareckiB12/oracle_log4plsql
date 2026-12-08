@@ -1,0 +1,5 @@
+.env
+output/*.ndjson
+output/*.log
+__pycache__/
+*.pyc

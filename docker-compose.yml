@@ -1,0 +1,152 @@
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    container_name: loglab-oracle
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD:-OracleLabPass123}
+      LOG4PLSQL_PASSWORD: ${LOG4PLSQL_PASSWORD:-Log4PlsqlPass123}
+      LOGSTASH_DB_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
+    ports:
+      - "${ORACLE_PORT:-1521}:1521"
+    volumes:
+      - oracle-data:/opt/oracle/oradata
+      - ./oracle/init:/container-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 25
+      start_period: 20s
+    networks:
+      - loglab-net
+
+  log-generator:
+    build:
+      context: ./generator
+    container_name: loglab-generator
+    restart: unless-stopped
+    depends_on:
+      oracle:
+        condition: service_healthy
+    environment:
+      ORACLE_DSN: oracle:1521/FREEPDB1
+      ORACLE_USER: LOG4PLSQL
+      ORACLE_PASSWORD: ${LOG4PLSQL_PASSWORD:-Log4PlsqlPass123}
+      GENERATOR_INTERVAL_SEC: ${GENERATOR_INTERVAL_SEC:-2}
+      GENERATOR_BATCH_SIZE: ${GENERATOR_BATCH_SIZE:-3}
+      GENERATOR_SEED_COUNT: ${GENERATOR_SEED_COUNT:-15}
+    networks:
+      - loglab-net
+
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    container_name: loglab-opensearch
+    environment:
+      cluster.name: loglab-cluster
+      node.name: loglab-node1
+      discovery.type: single-node
+      bootstrap.memory_lock: "false"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "${OPENSEARCH_PORT:-9200}:9200"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks:
+      - loglab-net
+
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.19.1
+    container_name: loglab-dashboards
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports:
+      - "${DASHBOARDS_PORT:-5601}:5601"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:5601/api/status | grep -q '\"state\":\"green\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 25
+      start_period: 20s
+    networks:
+      - loglab-net
+
+  vector:
+    image: timberio/vector:0.45.0-alpine
+    container_name: loglab-vector
+    restart: unless-stopped
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    command: ["--config", "/etc/vector/vector.yaml"]
+    ports:
+      - "${VECTOR_HTTP_PORT:-8686}:8686"
+      - "${VECTOR_API_PORT:-8687}:8687"
+    volumes:
+      - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
+      - ./output:/var/log/vector-output
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8687/health | grep -q '\"ok\":true'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - loglab-net
+
+  logstash:
+    build:
+      context: ./logstash
+    container_name: loglab-logstash
+    restart: unless-stopped
+    depends_on:
+      oracle:
+        condition: service_healthy
+      vector:
+        condition: service_healthy
+    environment:
+      LS_JAVA_OPTS: "-Xms512m -Xmx512m"
+      ORACLE_JDBC_URL: "jdbc:oracle:thin:@//oracle:1521/FREEPDB1"
+      ORACLE_RO_USER: "LOGSTASH_RO"
+      ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
+      JDBC_POLL_SCHEDULE: ${JDBC_POLL_SCHEDULE:-*/5 * * * * *}
+      VECTOR_URL: "http://vector:8686/oracle/log4plsql"
+    ports:
+      - "${LOGSTASH_API_PORT:-9600}:9600"
+    volumes:
+      - ./logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
+      - ./logstash/config/pipelines.yml:/usr/share/logstash/config/pipelines.yml:ro
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+      - logstash-state:/usr/share/logstash/state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9600/_node/stats/pipelines >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 25
+      start_period: 30s
+    networks:
+      - loglab-net
+
+volumes:
+  oracle-data:
+  opensearch-data:
+  logstash-state:
+
+networks:
+  loglab-net:
+    driver: bridge
