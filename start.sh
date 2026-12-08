@@ -88,13 +88,13 @@ wait_for_healthy logstash 180
 wait_for_healthy opensearch-dashboards 180
 wait_for_healthy log-generator 60
 
-# Automatyczne utworzenie Index Pattern w OpenSearch Dashboards (idempotentnie, przez kontener opensearch)
-echo "[start] Konfigurowanie Index Pattern 'oracle-log4plsql-*' w OpenSearch Dashboards..."
+# Automatyczne utworzenie Index Pattern w OpenSearch Dashboards dla Data Stream (idempotentnie)
+echo "[start] Konfigurowanie Index Pattern 'logs-oracle.log4plsql-*' w OpenSearch Dashboards..."
 docker compose exec -T opensearch curl -sf -X POST \
-  "http://opensearch-dashboards:5601/api/saved_objects/index-pattern/oracle-log4plsql" \
+  "http://opensearch-dashboards:5601/api/saved_objects/index-pattern/logs-oracle-log4plsql" \
   -H "osd-xsrf: true" \
   -H "Content-Type: application/json" \
-  -d '{"attributes":{"title":"oracle-log4plsql-*","timeFieldName":"@timestamp"}}' \
+  -d '{"attributes":{"title":"logs-oracle.log4plsql-*","timeFieldName":"@timestamp"}}' \
   >/dev/null 2>&1 || true
 
 cat <<EOF

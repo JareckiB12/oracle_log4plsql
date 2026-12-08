@@ -32,18 +32,22 @@ for f in output/parsed-logs.ndjson output/errors.ndjson; do
 done
 
 echo ""
-echo "=== 4. OpenSearch: zindeksowane dokumenty (oracle-log4plsql-*) ==="
-docker compose exec -T opensearch curl -sf "http://localhost:9200/oracle-log4plsql-*/_count?pretty" || echo "Brak jeszcze indeksów oracle-log4plsql-*"
+echo "=== 4. OpenSearch: status Data Stream (logs-oracle.log4plsql-lab) ==="
+docker compose exec -T opensearch curl -sf "http://localhost:9200/_data_stream/logs-oracle.log4plsql-lab?pretty" || echo "Brak Data Stream logs-oracle.log4plsql-lab"
 
 echo ""
-echo "=== 5. OpenSearch: rozkład po log.level oraz parse_format ==="
-docker compose exec -T opensearch curl -sf -X POST "http://localhost:9200/oracle-log4plsql-*/_search?pretty" \
+echo "=== 5. OpenSearch: zindeksowane dokumenty w Data Stream ==="
+docker compose exec -T opensearch curl -sf "http://localhost:9200/logs-oracle.log4plsql-lab/_count?pretty" || echo "Brak jeszcze dokumentów w logs-oracle.log4plsql-lab"
+
+echo ""
+echo "=== 6. OpenSearch: rozkład po log.level oraz parse_format ==="
+docker compose exec -T opensearch curl -sf -X POST "http://localhost:9200/logs-oracle.log4plsql-lab/_search?pretty" \
   -H "Content-Type: application/json" \
   -d '{
     "size": 1,
     "sort": [{"@timestamp": {"order": "desc"}}],
     "aggs": {
-      "by_level": { "terms": { "field": "log.level.keyword", "size": 10 } },
-      "by_format": { "terms": { "field": "parse_format.keyword", "size": 10 } }
+      "by_level": { "terms": { "field": "log.level", "size": 10 } },
+      "by_format": { "terms": { "field": "parse_format", "size": 10 } }
     }
   }' || true

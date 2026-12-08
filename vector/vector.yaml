@@ -244,10 +244,12 @@ sinks:
     endpoints:
       - "http://opensearch:9200"
     api_version: v8
-    mode: bulk
-    id_key: doc_id
-    bulk:
-      index: "oracle-log4plsql-%Y.%m.%d"
+    mode: data_stream
+    data_stream:
+      type: logs
+      dataset: oracle.log4plsql
+      namespace: lab
+      auto_routing: false
     batch:
       max_events: 500
       timeout_secs: 2

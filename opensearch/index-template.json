@@ -1,0 +1,62 @@
+{
+  "index_patterns": ["logs-oracle.log4plsql-*"],
+  "data_stream": {
+    "timestamp_field": {
+      "name": "@timestamp"
+    }
+  },
+  "priority": 500,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0
+    },
+    "mappings": {
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "ingested_at": { "type": "date" },
+        "doc_id": { "type": "keyword" },
+        "message": { "type": "text" },
+        "raw_message": { "type": "text" },
+        "parse_format": { "type": "keyword" },
+        "pii_redacted": { "type": "boolean" },
+        "log": {
+          "properties": {
+            "level": { "type": "keyword" },
+            "level_num": { "type": "integer" }
+          }
+        },
+        "oracle": {
+          "properties": {
+            "tlog_id": { "type": "long" },
+            "user": { "type": "keyword" },
+            "source_system": { "type": "keyword" },
+            "source_table": { "type": "keyword" },
+            "lhsecs": { "type": "integer" },
+            "error_code": { "type": "keyword" },
+            "error_message": { "type": "text" },
+            "stack_trace": { "type": "keyword" }
+          }
+        },
+        "app": {
+          "properties": {
+            "section": { "type": "keyword" },
+            "domain": { "type": "keyword" },
+            "module": { "type": "keyword" },
+            "package": { "type": "keyword" },
+            "procedure": { "type": "keyword" }
+          }
+        },
+        "pipeline": {
+          "properties": {
+            "collector": { "type": "keyword" },
+            "aggregator": { "type": "keyword" }
+          }
+        }
+      }
+    }
+  },
+  "_meta": {
+    "description": "Index template for Oracle log4plsql OpenSearch Data Streams"
+  }
+}

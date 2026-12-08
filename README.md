@@ -33,10 +33,11 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
                                       │  - Route: errors      │
                                       └──┬──────────────────┬─┘
                                          │                  │
-                         Bulk API (_id)  ▼                  ▼  NDJSON
+                         Data Stream     ▼                  ▼  NDJSON
                               ┌───────────────────┐  ┌─────────────────────┐
                               │  OpenSearch 3.10.1│  │ ./output/*.ndjson   │
-                              └─────────┬─────────┘  └─────────────────────┘
+                              │  logs-oracle...   │  └─────────────────────┘
+                              └─────────┬─────────┘
                                         │
                                         ▼
                               ┌───────────────────┐
@@ -52,7 +53,8 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
 | `log-generator` | `python:3.12-slim` + `oracledb` | Ciągłe zasilanie `TLOG` przez wywołania `LOG4PLSQL.PLOG.*` (różne formaty wpisów i poziomy logów). |
 | `logstash` | `logstash:9.5.7` + `ojdbc11` | Przyrostowe pobieranie rekordów przez `logstash-input-jdbc` (z trwałym plikiem stanu na wolumenie) i wysyłka do Vectora. |
 | `vector` | `timberio/vector:0.63.0-alpine` | Agregator parsujący: normalizacja, parsowanie błędów `ORA-*`/JSON/`key=value`, maskowanie PII, routing i wysyłka do OpenSearch oraz plików NDJSON. |
-| `opensearch` | `opensearchproject/opensearch:3.10.1` | Magazyn i wyszukiwarka sparsowanych logów (indeksy dzienne `oracle-log4plsql-YYYY.MM.DD`). |
+| `opensearch` | `opensearchproject/opensearch:3.10.1` | Magazyn i wyszukiwarka sparsowanych logów zapisywanych w Data Stream `logs-oracle.log4plsql-lab` (backing indices `.ds-logs-oracle.log4plsql-lab-*`). |
+| `opensearch-init` | `opensearchproject/opensearch:3.10.1` | Jednorazowy kontener inicjalizujący Index Template (`opensearch/index-template.json`) oraz Data Stream `logs-oracle.log4plsql-lab` przed startem Vectora. |
 | `opensearch-dashboards` | `opensearchproject/opensearch-dashboards:3.10.0` | Interfejs WWW (`http://localhost:5601`) do eksploracji, filtrowania i wizualizacji logów. |
 
 ---
@@ -88,7 +90,7 @@ Skrypt automatycznie:
 1. Utworzy plik `.env` na bazie `.env.example` (jeśli jeszcze nie istnieje).
 2. Zbuduje obrazy `logstash` (z `ojdbc11`) oraz `log-generator`.
 3. Uruchomi wszystkie 6 kontenerów i poczeka na ich healthchecki.
-4. Utworzy w OpenSearch Dashboards gotowy **Index Pattern** `oracle-log4plsql-*` z polem czasu `@timestamp`.
+4. Utworzy w OpenSearch Index Template + Data Stream `logs-oracle.log4plsql-lab` (poprzez `opensearch-init`) oraz gotowy **Index Pattern** `logs-oracle.log4plsql-*` w OpenSearch Dashboards z polem czasu `@timestamp`.
 
 > Pierwsze uruchomienie trwa ok. 2–4 minuty (pobranie obrazów + inicjalizacja bazy Oracle). Kolejne starty zajmują ok. 30–60 s.
 
@@ -121,7 +123,7 @@ Sprawdza liczbę rekordów w Oracle `TLOG`, aktualny stan `:sql_last_value` w Lo
 
 ### Przeglądanie sparsowanych logów w OpenSearch Dashboards
 1. Otwórz w przeglądarce: **http://localhost:5601/app/discover**
-2. Wybierz wzorzec indeksu `oracle-log4plsql-*` (utworzony automatycznie przez `./start.sh`).
+2. Wybierz wzorzec indeksu `logs-oracle.log4plsql-*` (utworzony automatycznie przez `./start.sh`).
 3. Przykładowe filtry DQL w pasku wyszukiwania:
    * Tylko błędy Oracle: `oracle.error_code: *`
    * Konkretny kod błędu: `oracle.error_code: "ORA-00001"`
@@ -197,7 +199,7 @@ Logstash wykonuje wyłącznie lekki `SELECT` z `TLOG` + `LEFT JOIN TLOGLEVEL` or
    * Osadzony JSON (np. `Payment gateway response: {...}`) → obiekt `parsed.*` i czyste `message`.
    * Pary `key=value` (w tym polskie znaki UTF-8) → obiekt `parsed.*` z automatyczną konwersją metryk (`duration_ms`, `elapsed_ms`, `latency_ms`, `amount`, itp.) na typy liczbowe.
 5. **Redakcja PII**: automatyczne maskowanie adresów e-mail (`[REDACTED_EMAIL]`) z flagą `pii_redacted: true`.
-6. **Idempotentność w OpenSearch**: każde zdarzenie dostaje deterministyczny klucz `doc_id = "tlog-<ID>"` mapowany na `_id` dokumentu w OpenSearch — ponowne przesłanie tego samego wiersza z `TLOG` nadpisuje dokument zamiast tworzyć duplikat.
+6. **Zapis do OpenSearch Data Stream (`mode: data_stream`)**: Vector wysyła zdarzenia akcją `create` (append-only) do Data Stream **`logs-oracle.log4plsql-lab`** (`type: logs`, `dataset: oracle.log4plsql`, `namespace: lab`). Szablon [opensearch/index-template.json](opensearch/index-template.json) wymusza jawne typy pól (`@timestamp`, `keyword`, `long`, `boolean`) i tworzy indeksy bazowe `.ds-logs-oracle.log4plsql-lab-000001`. Pole `doc_id` (`tlog-<ID>`) jest zachowywane w dokumencie do śledzenia i wykrywania ewentualnych duplikatów.
 7. **Routing**: strumień błędów (`ERROR` / `FATAL`) kierowany osobno do `output/errors.ndjson` i na konsolę kontenera `vector`.
 
 ### Testy jednostkowe reguł VRL
@@ -209,6 +211,19 @@ Następnie przeładuj kontener Vectora:
 ```bash
 docker compose restart vector
 ```
+
+---
+
+## OpenSearch Data Stream — jak działa w tym labie
+
+Lab zapisuje zdarzenia do natywnego **Data Streamu** OpenSearch zamiast do zwykłych indeksów dziennych:
+
+* **Konwencja nazewnictwa**: `<type>-<dataset>-<namespace>` → **`logs-oracle.log4plsql-lab`** (konfigurowana w `vector/vector.yaml` w bloku `sinks.opensearch_all` z `mode: data_stream`).
+* **Index Template (`opensearch/index-template.json`)**: dopasowany wzorcem `logs-oracle.log4plsql-*`, z blokiem `"data_stream": { "timestamp_field": { "name": "@timestamp" } }` oraz jawnym mapowaniem pól (`@timestamp` jako `date`, `log.level`/`parse_format`/`oracle.error_code`/`app.*` jako `keyword`, `oracle.tlog_id` jako `long`).
+* **Kolejność inicjalizacji (`opensearch-init`)**: jednorazowy kontener `opensearch-init` wgrywa szablon i tworzy Data Stream **zanim** wystartuje Vector (`condition: service_completed_successfully`). Gwarantuje to, że OpenSearch nie utworzy zwykłego indeksu przez auto-creation.
+* **Indeksy bazowe i rollover**: dokumenty trafiają do ukrytych indeksów bazowych `.ds-logs-oracle.log4plsql-lab-000001`, `.ds-logs-oracle.log4plsql-lab-000002` itd. Na produkcji rollover i retencję kontroluje polityka **ISM (Index State Management)**.
+* **Dynamiczny routing przy wielu środowiskach/bazach**: w `vector/vector.yaml` można włączyć `auto_routing: true` lub użyć szablonu np. `namespace: "{{ oracle.env }}"`, aby rozdzielać strumienie na `logs-oracle.log4plsql-prod`, `logs-oracle.log4plsql-uat` itp. przy jednym wspólnym szablonie `logs-oracle.log4plsql-*`.
+* **Semantyka append-only (`create`)**: Data Streamy przyjmują wyłącznie operacje `create` (nie nadpisują istniejących dokumentów po `_id`). Dlatego o brak duplikatów dba trwały stan Logstasha (`last_run_metadata_path`), a pole `doc_id` (`tlog-<ID>`) zapisywane w dokumencie ułatwia audyt i ewentualną deduplikację analityczną.
 
 ---
 
@@ -235,8 +250,16 @@ docker compose exec log-generator python /app/generator.py --burst 2000
 ```
 Obserwuj stronicowanie po stronie Logstasha (`jdbc_page_size => 1000`) i przepływ paczek przez Vector do OpenSearch.
 
-### 3. Test ponownego zaczytania (idempotentność `_id` w OpenSearch)
-Jeśli zresetujesz stan Logstasha (`docker compose exec logstash rm -f /usr/share/logstash/state/.logstash_jdbc_last_run && docker compose restart logstash`), Logstash pobierze ponownie całą tabelę `TLOG` od `ID = 1`, ale w OpenSearch **nie powstaną duplikaty**, ponieważ Vector zapisuje dokumenty pod deterministycznym `_id = tlog-<ID>`.
+### 3. Test rollover Data Streamu w OpenSearch
+Data Streamy w OpenSearch wspierają natywny rollover (automatycznie przez polityki ISM lub ręcznie przez API):
+```bash
+# Sprawdź bieżące indeksy bazowe Data Streamu (np. .ds-logs-oracle.log4plsql-lab-000001)
+docker compose exec -T opensearch curl -sf "http://localhost:9200/_data_stream/logs-oracle.log4plsql-lab?pretty"
+
+# Wykonaj ręczny rollover (powstanie nowy indeks zapisu ...-000002)
+docker compose exec -T opensearch curl -sf -X POST "http://localhost:9200/logs-oracle.log4plsql-lab/_rollover?pretty"
+```
+> **Uwaga o semantyce Data Stream (append-only):** Data Streamy akceptują wyłącznie operacje `create` (nie nadpisują dokumentów po `_id` jak zwykłe indeksy), dlatego przy ponownym zaczytaniu tych samych rekordów z `TLOG` warto polegać na trwałym stanie Logstasha (`last_run_metadata_path`) oraz zachowanym polu `doc_id` (`tlog-<ID>`) do ewentualnej deduplikacji analitycznej.
 
 ---
 
@@ -255,7 +278,7 @@ Gdy Logstash pełni wyłącznie rolę lekkiego ekstraktora JDBC (a całe parsowa
 
 1. **Zapis do tabeli `TLOG` w Oracle (`log file sync`)**: oryginalny `log4plsql` przy każdym wpisie `PLOG.*` wykonuje `PRAGMA AUTONOMOUS_TRANSACTION` + `COMMIT`. W praktyce na klasycznej bazie Oracle to sama tabela `TLOG` zwykle wysyca się wcześniej (kilkaset – kilka tys. EPS), zanim nasyci się jedna dobrze skonfigurowana instancja Logstasha.
 2. **Jednowątkowość `logstash-input-jdbc`**: pojedynczy input JDBC wykonuje zapytania sekwencyjnie (kolejny cykl rusza dopiero po zakończeniu poprzedniego). Skalowanie ponad ~15–20k EPS wymaga podziału na kilka równoległych pipeline'ów (np. po `MOD(ID, N)` lub partycjach `TLOG`).
-3. **Opóźnione `COMMIT`-y w Oracle przy wysokim EPS**: przy wielu równoległych sesjach sesja B może zatwierdzić `ID = 1002` minimalnie wcześniej niż sesja A zatwierdzi `ID = 1001`. Jeśli Logstash trafi dokładnie w to okno, przesunie `:sql_last_value` na `1002` i pominie `1001`. Mitigacja produkcyjna: warunek bufora czasowego `AND t.ldate < SYSDATE - INTERVAL '2' SECOND` lub okresowy re-scan z lekkim cofnięciem `ID` (deterministyczne `_id = tlog-<ID>` w Vectorze zapobiega duplikatom w OpenSearch).
+3. **Opóźnione `COMMIT`-y w Oracle przy wysokim EPS**: przy wielu równoległych sesjach sesja B może zatwierdzić `ID = 1002` minimalnie wcześniej niż sesja A zatwierdzi `ID = 1001`. Jeśli Logstash trafi dokładnie w to okno, przesunie `:sql_last_value` na `1002` i pominie `1001`. Mitigacja produkcyjna (szczególnie zalecana przy append-only Data Streamach): warunek bufora czasowego `AND t.ldate < SYSDATE - INTERVAL '2' SECOND`, który eliminuje wyścig z trwającymi transakcjami bez konieczności ponownego wysyłania rekordów.
 
 ### Kluczowe parametry strojenia pod wysoki wolumen
 
@@ -332,7 +355,7 @@ Przykładowa architektura dla ~170 baz Oracle sprowadza się do **~12–20 insta
 
 #### Krytyczne zasady wdrożeniowe dla wielu baz
 
-1. **Unikalny `_id` w OpenSearch (unikanie kolizji między bazami)**: każda baza ma własną sekwencję `SQ_STLOG` od `1`. Logstash musi dodawać jednoznaczny identyfikator bazy (`source_db`), a Vector powinien budować `doc_id = .oracle.source_db + "-tlog-" + to_string(tlog_id)`.
+1. **Jednoznaczna identyfikacja bazy i routing Data Streamów**: każda baza ma własną sekwencję `SQ_STLOG` od `1`. Logstash musi dodawać unikalny identyfikator bazy (`source_db`) i środowiska (`env`), a Vector budować unikalne `doc_id = .oracle.source_db + "-tlog-" + to_string(tlog_id)` oraz kierować zdarzenia do odpowiedniego `namespace` Data Streamu (np. `logs-oracle.log4plsql-<env>`).
 2. **Osobny plik stanu `last_run_metadata_path` per baza**: np. `/state/last_run_<DB_NAME>.yml` na trwałym wolumenie/PVC — nigdy współdzielony między bazami.
 3. **Jitter w harmonogramie (`schedule`)**: rozłożenie startów pollingu w różnych sekundach (np. baza 1: `0,15,30,45 * * * * *`, baza 2: `1,16,31,46 * * * * *`), aby 30 baz nie odpytywało jednocześnie w tej samej sekundzie (*thundering herd*).
 4. **Krótkie timeouty JDBC**: przy dużej flocie zawsze część baz ma okna serwisowe — ustaw `oracle.net.CONNECT_TIMEOUT=5000`, `oracle.jdbc.ReadTimeout=15000` oraz `jdbc_validate_connection => true`, aby niedostępna baza nie blokowała wątków.
