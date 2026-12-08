@@ -3,9 +3,3 @@
   pipeline.workers: 2
   pipeline.batch.size: 500
   pipeline.batch.delay: 50
-
-- pipeline.id: pdb_pay_prod
-  path.config: "/usr/share/logstash/pipeline/pdb_pay_prod.conf"
-  pipeline.workers: 2
-  pipeline.batch.size: 500
-  pipeline.batch.delay: 50

@@ -54,7 +54,8 @@
           "properties": {
             "collector": { "type": "keyword" },
             "collector_instance": { "type": "keyword" },
-            "aggregator": { "type": "keyword" }
+            "aggregator": { "type": "keyword" },
+            "aggregator_node": { "type": "keyword" }
           }
         }
       }

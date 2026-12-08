@@ -1,0 +1,97 @@
+# Auto-generated from inventory/databases.json
+collectorInstance: java-poller
+httpPort: 8081
+
+vector:
+  primaryEndpoints:
+    - "http://haproxy:8080/oracle/log4plsql"
+  fallbackEndpoints:
+    - "http://vector-1:8080/oracle/log4plsql"
+    - "http://vector-2:8080/oracle/log4plsql"
+    - "http://vector-3:8080/oracle/log4plsql"
+  compression: true
+  connectTimeoutMs: 5000
+  requestTimeoutMs: 30000
+  maxBatchEvents: 500
+  maxBatchBytes: 2097152
+  senderConcurrency: 8
+  circuitFailureThreshold: 3
+  circuitOpenDurationMs: 10000
+  retryInitialBackoffMs: 1000
+  retryMaxBackoffMs: 30000
+  poisonPillMaxAttempts: 3
+
+buffer:
+  dataDir: "/var/lib/poller"
+  segmentMaxBytes: 16777216
+  diskMaxMb: 1024
+  backpressureHighWatermark: 0.85
+  backpressureLowWatermark: 0.70
+  ramQueueCapacity: 512
+
+defaults:
+  fetchSize: 5000
+  maxRowsPerPoll: 50000
+  commitLagSeconds: 2
+  connectTimeoutMs: 5000
+  readTimeoutMs: 15000
+  queryTimeoutSec: 15
+  username: "LOGSTASH_RO"
+  password: "${ORACLE_RO_PASSWORD}"
+  onSequenceReset: "warn_and_halt"
+  transientInitialBackoffSec: 5
+  transientMaxBackoffSec: 60
+  authBackoffSec: 900
+  schemaBackoffSec: 300
+
+tiers:
+  tier1:
+    pollIntervalSec: 3
+    poolMaxSize: 2
+    poolMinIdle: 1
+  tier2:
+    pollIntervalSec: 10
+    poolMaxSize: 1
+    poolMinIdle: 0
+  tier3:
+    pollIntervalSec: 10
+    poolMaxSize: 1
+    poolMinIdle: 0
+
+databases:
+  - name: PDB_PAY_PROD
+    tier: tier1
+    env: prod
+    host: oracle
+    port: 1521
+    serviceName: PDB_PAY_PROD
+    pollIntervalSec: 3
+    jitterOffsetSec: 1
+    onSequenceReset: warn_and_halt
+  - name: PDB_BILL_PROD
+    tier: tier1
+    env: prod
+    host: oracle
+    port: 1521
+    serviceName: PDB_BILL_PROD
+    pollIntervalSec: 3
+    jitterOffsetSec: 2
+    onSequenceReset: warn_and_halt
+  - name: PDB_SHIP_PROD
+    tier: tier2
+    env: prod
+    host: oracle
+    port: 1521
+    serviceName: PDB_SHIP_PROD
+    pollIntervalSec: 10
+    jitterOffsetSec: 4
+    onSequenceReset: warn_and_halt
+  - name: PDB_ARCH_UAT
+    tier: tier3
+    env: uat
+    host: oracle
+    port: 1521
+    serviceName: PDB_ARCH_UAT
+    pollIntervalSec: 10
+    jitterOffsetSec: 8
+    onSequenceReset: warn_and_reset

@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 """
-Generator konfiguracji Logstash (pipelines.yml + pliki .conf) na podstawie
-centralnego inwentarza inventory/databases.json (wzorzec GitOps / Config-as-Code).
+Generator konfiguracji Logstash (tier1 + tier2) ORAZ Java 21 Pollera (poller.yaml)
+na podstawie centralnego inwentarza inventory/databases.json.
 
-Implementuje wszystkie produkcyjne zabezpieczenia:
-- osobny plik stanu last_run_metadata_path dla każdej bazy,
-- jitter w harmonogramie (schedule),
-- krótkie timeouty JDBC (CONNECT_TIMEOUT=5, TRANSPORT_CONNECT_TIMEOUT=5),
-- kursor bez OFFSET (jdbc_paging_enabled => false + jdbc_fetch_size => 5000),
-- keyset pagination (FETCH FIRST 50000 ROWS ONLY),
-- bufor 2s na opóźnione COMMIT-y (t.ldate < SYSDATE - INTERVAL '2' SECOND),
-- kompresję HTTP gzip + pulę połączeń do Vectora,
-- jednoznaczne metadane source_db / source_env / source_tier / collector_instance.
+Tryby (--mode):
+  both      : 4 bazy -> Logstash (tier1+tier2), 4 bazy -> Java Poller (porównanie 1:1 bez duplikatów)
+  logstash  : wszystkie 8 baz -> Logstash (tier1+tier2)
+  java      : wszystkie 8 baz -> Java Poller
 """
 
+import argparse
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INVENTORY_PATH = ROOT / "inventory" / "databases.json"
-OUT_ROOT = ROOT / "logstash" / "generated"
+LOGSTASH_OUT = ROOT / "logstash" / "generated"
+JAVA_OUT = ROOT / "java-poller" / "config" / "poller.yaml"
 
 
 def render_jdbc_input(db: dict) -> str:
@@ -30,7 +27,6 @@ def render_jdbc_input(db: dict) -> str:
     collector = db["logstash_instance"]
     schedule = db["schedule"]
 
-    # TNS descriptor z twardym CONNECT_TIMEOUT=5s chroni przed zawieszeniem wątku przy awarii jednej bazy
     jdbc_url = (
         "jdbc:oracle:thin:@(DESCRIPTION="
         "(CONNECT_TIMEOUT=5)(TRANSPORT_CONNECT_TIMEOUT=5)(RETRY_COUNT=0)"
@@ -46,21 +42,17 @@ def render_jdbc_input(db: dict) -> str:
     jdbc_user => "${{ORACLE_RO_USER}}"
     jdbc_password => "${{ORACLE_RO_PASSWORD}}"
 
-    # Szybkie wykrywanie niedostępności pojedynczej bazy (izolacja awarii)
     jdbc_validate_connection => true
     jdbc_validation_timeout => 5
     connection_retry_attempts => 1
     connection_retry_attempts_wait_time => 1
 
-    # Kursor bez OFFSET (O(N)) + duży fetch sieciowy zamiast stronicowania O(N^2)
     jdbc_paging_enabled => false
     jdbc_fetch_size => 5000
     jdbc_default_timezone => "UTC"
 
-    # Harmonogram z jitterem (przesunięcie sekundowe między bazami)
     schedule => "{schedule}"
 
-    # Osobny plik stanu dla każdej bazy
     use_column_value => true
     tracking_column => "id"
     tracking_column_type => "numeric"
@@ -69,7 +61,6 @@ def render_jdbc_input(db: dict) -> str:
 
     lowercase_column_names => true
 
-    # Keyset pagination (FETCH FIRST 50000) + bufor 2s na opóźnione COMMIT-y w Oracle
     statement => "
       SELECT
         t.id,
@@ -95,7 +86,6 @@ def render_jdbc_input(db: dict) -> str:
 
 
 FILTER_AND_OUTPUT = """filter {
-  # Minimalistyczny filter — ciężkie parsowanie wykonuje Vector
   mutate {
     convert => {
       "id" => "integer"
@@ -128,26 +118,20 @@ output {
 """
 
 
-def main():
-    data = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
-    databases = data["databases"]
-
-    by_instance: dict[str, list[dict]] = {}
+def render_logstash(databases: list[dict]):
+    by_instance: dict[str, list[dict]] = {"logstash-tier1": [], "logstash-tier2": []}
     for db in databases:
         by_instance.setdefault(db["logstash_instance"], []).append(db)
 
     for instance, dbs in by_instance.items():
         short = instance.replace("logstash-", "")
-        inst_dir = OUT_ROOT / short
+        inst_dir = LOGSTASH_OUT / short
         pipe_dir = inst_dir / "pipeline"
         pipe_dir.mkdir(parents=True, exist_ok=True)
-
-        # Wyczyść stare pliki .conf przed wygenerowaniem nowych
         for old in pipe_dir.glob("*.conf"):
             old.unlink()
 
         pipelines_entries: list[str] = []
-
         dedicated = [d for d in dbs if d.get("pipeline_mode") == "dedicated"]
         shared = [d for d in dbs if d.get("pipeline_mode") != "dedicated"]
 
@@ -192,10 +176,112 @@ def main():
             )
 
         (inst_dir / "pipelines.yml").write_text("\n".join(pipelines_entries), encoding="utf-8")
-        print(
-            f"[render] {instance}: wygenerowano {len(dedicated)} dedykowanych pipeline'ów "
-            f"+ {1 if shared else 0} wspólny ({len(shared)} baz) -> {inst_dir}"
+        print(f"[render] {instance}: {len(dbs)} baz -> {inst_dir}")
+
+
+def render_java_poller(databases: list[dict]):
+    JAVA_OUT.parent.mkdir(parents=True, exist_ok=True)
+    db_lines: list[str] = []
+    for db in databases:
+        reset_policy = "warn_and_reset" if db["env"] == "uat" else "warn_and_halt"
+        db_lines.append(
+            f"  - name: {db['name']}\n"
+            f"    tier: {db['tier']}\n"
+            f"    env: {db['env']}\n"
+            f"    host: oracle\n"
+            f"    port: 1521\n"
+            f"    serviceName: {db['pdb']}\n"
+            f"    pollIntervalSec: {db['poll_interval_sec']}\n"
+            f"    jitterOffsetSec: {db['jitter_offset_sec']}\n"
+            f"    onSequenceReset: {reset_policy}"
         )
+
+    yaml_text = f"""# Auto-generated from inventory/databases.json
+collectorInstance: java-poller
+httpPort: 8081
+
+vector:
+  primaryEndpoints:
+    - "http://haproxy:8080/oracle/log4plsql"
+  fallbackEndpoints:
+    - "http://vector-1:8080/oracle/log4plsql"
+    - "http://vector-2:8080/oracle/log4plsql"
+    - "http://vector-3:8080/oracle/log4plsql"
+  compression: true
+  connectTimeoutMs: 5000
+  requestTimeoutMs: 30000
+  maxBatchEvents: 500
+  maxBatchBytes: 2097152
+  senderConcurrency: 8
+  circuitFailureThreshold: 3
+  circuitOpenDurationMs: 10000
+  retryInitialBackoffMs: 1000
+  retryMaxBackoffMs: 30000
+  poisonPillMaxAttempts: 3
+
+buffer:
+  dataDir: "/var/lib/poller"
+  segmentMaxBytes: 16777216
+  diskMaxMb: 1024
+  backpressureHighWatermark: 0.85
+  backpressureLowWatermark: 0.70
+  ramQueueCapacity: 512
+
+defaults:
+  fetchSize: 5000
+  maxRowsPerPoll: 50000
+  commitLagSeconds: 2
+  connectTimeoutMs: 5000
+  readTimeoutMs: 15000
+  queryTimeoutSec: 15
+  username: "LOGSTASH_RO"
+  password: "${{ORACLE_RO_PASSWORD}}"
+  onSequenceReset: "warn_and_halt"
+  transientInitialBackoffSec: 5
+  transientMaxBackoffSec: 60
+  authBackoffSec: 900
+  schemaBackoffSec: 300
+
+tiers:
+  tier1:
+    pollIntervalSec: 3
+    poolMaxSize: 2
+    poolMinIdle: 1
+  tier2:
+    pollIntervalSec: 10
+    poolMaxSize: 1
+    poolMinIdle: 0
+  tier3:
+    pollIntervalSec: 10
+    poolMaxSize: 1
+    poolMinIdle: 0
+
+databases:
+{chr(10).join(db_lines)}
+"""
+    JAVA_OUT.write_text(yaml_text, encoding="utf-8")
+    print(f"[render] java-poller: {len(databases)} baz -> {JAVA_OUT}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["both", "logstash", "java"], default="both")
+    args = parser.parse_args()
+
+    all_dbs = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))["databases"]
+
+    if args.mode == "both":
+        ls_dbs = [d for d in all_dbs if d.get("both_owner") == "logstash"]
+        java_dbs = [d for d in all_dbs if d.get("both_owner") == "java"]
+        render_logstash(ls_dbs)
+        render_java_poller(java_dbs)
+    elif args.mode == "logstash":
+        render_logstash(all_dbs)
+        # Nadal wygeneruj poprawny poller.yaml dla ewentualnego przełączenia
+        render_java_poller(all_dbs)
+    else:  # java
+        render_logstash(all_dbs)
+        render_java_poller(all_dbs)
 
 
 if __name__ == "__main__":

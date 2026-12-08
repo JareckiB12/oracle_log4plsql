@@ -43,8 +43,10 @@ EMAILS = [
 DB_DOMAIN_PREFIX = {
     "PDB_ERP_PROD": "ERP",
     "PDB_PAY_PROD": "PAY",
+    "PDB_BILL_PROD": "BILL",
     "PDB_WMS_PROD": "WMS",
     "PDB_CRM_PROD": "CRM",
+    "PDB_SHIP_PROD": "SHIP",
     "PDB_RPT_UAT": "RPT",
     "PDB_ARCH_UAT": "ARCH",
 }

@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "java-poller"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["java-poller:8081"]
+
+  - job_name: "haproxy"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["haproxy:8404"]
+
+  - job_name: "vector"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets:
+          - "vector-1:9598"
+          - "vector-2:9598"
+          - "vector-3:9598"
+
+  - job_name: "logstash-and-opensearch"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["metrics-bridge:9105"]

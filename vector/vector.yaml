@@ -7,6 +7,10 @@ api:
   address: "0.0.0.0:8686"
 
 sources:
+  internal_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 5
+
   logstash_http:
     type: http_server
     address: "0.0.0.0:8080"
@@ -30,6 +34,7 @@ transforms:
       source_env = downcase(strip_whitespace(string(.source_env) ?? "lab"))
       source_tier = downcase(strip_whitespace(string(.source_tier) ?? "tier1"))
       collector_instance = strip_whitespace(string(.collector_instance) ?? "logstash")
+      aggregator_node = get_env_var("VECTOR_NODE_ID") ?? "vector"
 
       llevel_num, err = to_int(.llevel)
       if err != null {
@@ -219,7 +224,8 @@ transforms:
         "pipeline": {
           "collector": string(.ingested_by) ?? "logstash-jdbc",
           "collector_instance": collector_instance,
-          "aggregator": "vector"
+          "aggregator": "vector",
+          "aggregator_node": aggregator_node
         }
       }
 
@@ -264,11 +270,17 @@ sinks:
       max_events: 500
       timeout_secs: 2
 
+  prometheus_exporter:
+    type: prometheus_exporter
+    inputs:
+      - internal_metrics
+    address: "0.0.0.0:9598"
+
   file_all:
     type: file
     inputs:
       - parse_log4plsql
-    path: "/var/log/vector-output/parsed-logs.ndjson"
+    path: "/var/log/vector-output/parsed-${VECTOR_NODE_ID:-vector}.ndjson"
     encoding:
       codec: json
 
@@ -276,7 +288,7 @@ sinks:
     type: file
     inputs:
       - route_by_severity.errors
-    path: "/var/log/vector-output/errors.ndjson"
+    path: "/var/log/vector-output/errors-${VECTOR_NODE_ID:-vector}.ndjson"
     encoding:
       codec: json
 

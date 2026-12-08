@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: "Oracle Log4PLSQL Lab"
+    orgId: 1
+    folder: "Oracle Log4PLSQL"
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards

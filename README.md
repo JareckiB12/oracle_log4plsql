@@ -9,68 +9,57 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
 ## Architektura
 
 ```text
-┌───────────────────┐   6 wątków    ┌─────────────────────────────────────────┐
-│  log-generator    │ ────────────► │  Oracle 23ai Free — 6 niezależnych PDB  │
-│  (Python/oracledb)│  różne EPS    │  • Tier 1: PDB_ERP_PROD, PDB_PAY_PROD   │
-└───────────────────┘               │  • Tier 2: PDB_WMS_PROD, PDB_CRM_PROD   │
-                                    │  • Tier 3: PDB_RPT_UAT,  PDB_ARCH_UAT   │
+┌───────────────────┐   8 wątków    ┌─────────────────────────────────────────┐
+│  log-generator    │ ────────────► │  Oracle 23ai Free — 8 niezależnych PDB  │
+│  (Python/oracledb)│  różne EPS    │  • Tier 1: ERP, PAY, BILL (prod)        │
+└───────────────────┘               │  • Tier 2: WMS, CRM, SHIP (prod)        │
+                                    │  • Tier 3: RPT, ARCH (uat)              │
                                     └──────────┬───────────────────┬──────────┘
-                                               │ kursor bez OFFSET │ kursor bez OFFSET
-                                               │ + FETCH FIRST     │ + jitter (+0/2/4/6s)
+                         profil: logstash/both │                   │ profil: java/both
                                                ▼                   ▼
-                                  ┌────────────────────┐ ┌────────────────────┐
-                                  │  logstash-tier1    │ │  logstash-tier2    │
-                                  │  (2 dedykowane     │ │  (1 wspólny        │
-                                  │   pipeline'y, :9601│ │   pipeline, :9602) │
-                                  └─────────┬──────────┘ └─────────┬──────────┘
-                                            │  HTTP POST json_batch │
-                                            │  + gzip (:8080)       │
-                                            └──────────┬────────────┘
+                                  ┌────────────────────┐ ┌──────────────────────┐
+                                  │  2x Logstash 9.5.7 │ │  Java 21 Poller      │
+                                  │  tier1 (:9601)     │ │  Virtual Threads     │
+                                  │  tier2 (:9602)     │ │  Segment WAL + CB    │
+                                  └─────────┬──────────┘ │  (:8081 /status)     │
+                                            │            └─────────┬────────────┘
+                                            │  HTTP POST json_batch│ + gzip
+                                            └──────────┬───────────┘
                                                        ▼
                                           ┌──────────────────────────┐
-                                          │  Vector 0.63.0           │
-                                          │  (agregator parsujący)   │
-                                          │  - VRL: @timestamp/ORA-* │
-                                          │  - doc_id: <DB>-tlog-<ID>│
-                                          │  - Routing Data Streamów │
-                                          └────┬────────────────┬────┘
-                                               │                │
-                    Data Streams (prod + uat)  ▼                ▼  NDJSON
-                            ┌───────────────────────────┐  ┌─────────────────────┐
-                            │  OpenSearch 3.10.1        │  │ ./output/*.ndjson   │
-                            │  logs-oracle.log4plsql-*  │  └─────────────────────┘
-                            └─────────────┬─────────────┘
-                                          ▼
-                            ┌───────────────────────────┐
-                            │  OpenSearch Dashboards    │
-                            │  http://localhost:5601    │
-                            └───────────────────────────┘
+                                          │  HAProxy 3.1 (:8080)     │  ◄── failover na
+                                          │  Stats & Metrics (:8404) │      fallback vector-1/2/3
+                                          └───┬────────┬─────────┬───┘
+                                              ▼        ▼         ▼
+                                         [vector-1] [vector-2] [vector-3]
+                                         (Vector 0.63.0 + Prometheus :9598)
+                                                       │
+                    Data Streams (prod + uat)          ▼
+                            ┌───────────────────────────┐   ┌───────────────────┐
+                            │  OpenSearch 3.10.1 (:9200)│   │ Prometheus (:9092)│
+                            │  + Dashboards (:5601)     │   │ + Grafana (:3000) │
+                            └───────────────────────────┘   └───────────────────┘
 ```
 
-### Topologia 6 baz Oracle (PDB) i podział na 2 instancje Logstasha
+### 3 profile uruchomienia (`./start.sh --poller both|java|logstash`)
 
-Definicja całej floty znajduje się w centralnym inwentarzu [`inventory/databases.json`](inventory/databases.json), z którego [`scripts/render_configs.py`](scripts/render_configs.py) automatycznie generuje konfiguracje obu instancji Logstasha:
-
-| Baza (PDB) | Środowisko | Tier | Docelowe EPS | Logstash | Tryb pipeline'u | Jitter (`schedule`) | Data Stream w OpenSearch |
-|---|---|---|---|---|---|---|---|
-| `PDB_ERP_PROD` | `prod` | Tier 1 | ~10 EPS | `logstash-tier1` | dedykowany (`pdb_erp_prod`) | co 3 s (`+0s`) | `logs-oracle.log4plsql-prod` |
-| `PDB_PAY_PROD` | `prod` | Tier 1 | ~8 EPS | `logstash-tier1` | dedykowany (`pdb_pay_prod`) | co 3 s (`+1s`) | `logs-oracle.log4plsql-prod` |
-| `PDB_WMS_PROD` | `prod` | Tier 2 | ~3 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+0s`) | `logs-oracle.log4plsql-prod` |
-| `PDB_CRM_PROD` | `prod` | Tier 2 | ~2 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+2s`) | `logs-oracle.log4plsql-prod` |
-| `PDB_RPT_UAT` | `uat` | Tier 3 | ~0.8 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+4s`) | `logs-oracle.log4plsql-uat` |
-| `PDB_ARCH_UAT` | `uat` | Tier 3 | ~0.4 EPS | `logstash-tier2` | wspólny (`tier2_shared`) | co 8 s (`+6s`) | `logs-oracle.log4plsql-uat` |
+| Profil | Komenda | Podział 8 baz PDB |
+|---|---|---|
+| **`both`** *(domyślny)* | `./start.sh --poller both` | **4 bazy → Logstash** (`ERP`, `WMS`, `CRM`, `RPT`) + **4 bazy → Java 21 Poller** (`PAY`, `BILL`, `SHIP`, `ARCH`) — porównanie 1:1 bez duplikatów w Grafanie i OpenSearch! |
+| **`java`** | `./start.sh --poller java` | Wszystkie **8 baz PDB → 1 instancja Java 21 Pollera** (~150–250 MB RAM). |
+| **`logstash`** | `./start.sh --poller logstash` | Wszystkie **8 baz PDB → `logstash-tier1` (3 bazy) + `logstash-tier2` (5 baz)**. |
 
 ### Kontenery w labie
-| Usługa | Obraz | Rola |
-|---|---|---|
-| `oracle` | `gvenzl/oracle-free:23-slim-faststart` | 1 kontener CDB hostujący **6 w pełni niezależnych baz PDB** — każda z własną tabelą `TLOG`, `TLOGLEVEL`, sekwencją `SQ_STLOG` od `1`, pakietem `PLOG` i kontem read-only `LOGSTASH_RO`. |
-| `log-generator` | `python:3.12-slim` + `oracledb` | Wielowątkowy generator (po 1 wątku na każdą PDB z `inventory/databases.json`), symulujący różne tempo EPS oraz odporny na okna serwisowe wybranych baz. |
-| `logstash-tier1` | `logstash:9.5.7` + `ojdbc11` | Instancja Tier 1 (port API `9601`): 2 dedykowane pipeline'y dla najcięższych baz `prod`, kursor bez `OFFSET`, `FETCH FIRST 50000`, bufor 2 s na `COMMIT`, `http_compression => true`. |
-| `logstash-tier2` | `logstash:9.5.7` + `ojdbc11` | Instancja Tier 2/3 (port API `9602`): 1 wspólny pipeline z 4 blokami `jdbc` (jitter, krótkie timeouty `CONNECT_TIMEOUT=5`, osobne pliki stanu). |
-| `vector` | `timberio/vector:0.63.0-alpine` | Agregator parsujący: normalizacja, unikalny `doc_id = <DB>-tlog-<ID>`, parsowanie `ORA-*`/JSON/`key=value`, maskowanie PII, dynamiczny routing do Data Streamów `prod`/`uat` oraz plików NDJSON. |
-| `opensearch` | `opensearchproject/opensearch:3.10.1` | Magazyn i wyszukiwarka sparsowanych logów w 2 Data Streamach (`logs-oracle.log4plsql-prod` i `logs-oracle.log4plsql-uat`). |
-| `opensearch-init` | `opensearchproject/opensearch:3.10.1` | Jednorazowy kontener inicjalizujący Index Template (`opensearch/index-template.json`) oraz oba Data Streamy przed startem Vectora. |
-| `opensearch-dashboards` | `opensearchproject/opensearch-dashboards:3.10.0` | Interfejs WWW (`http://localhost:5601`) do eksploracji, filtrowania i wizualizacji logów. |
+| Usługa | Obraz / Technologia | Porty hosta | Rola |
+|---|---|---|---|
+| `oracle` | `gvenzl/oracle-free:23-slim-faststart` | `1521` | 1 kontener CDB hostujący **8 niezależnych baz PDB** (każda z własnym `TLOG`, `SQ_STLOG` od `1`, `PLOG`, `LOGSTASH_RO`). |
+| `log-generator` | `python:3.12-slim` + `oracledb` | — | 8-wątkowy generator ciągłego ruchu o zróżnicowanym EPS (z `inventory/databases.json`). |
+| `java-poller` | **Java 21 + Virtual Threads + `ojdbc11`** | `8081` | Lekki poller z trwałym buforem **Append-Only Segment WAL** + atomowym `checkpoints.json` (`fetched_id` / `acked_id`), failoverem HAProxy → `vector-1/2/3`, split `413`, DLQ, `ORA-01017` auth-pause, `/status`, `/metrics`, `/admin/reload`. |
+| `logstash-tier1/2` | `logstash:9.5.7` + `ojdbc11` | `9601` / `9602` | Dwie instancje Logstasha (dedykowane pipeline'y Tier 1 + wspólny pipeline Tier 2/3) do porównania z Java Pollerem. |
+| `haproxy` | `haproxy:3.1-alpine` | `8080`, `8404` | Load balancer HTTP (`roundrobin`, aktywne healthchecki `/health` na `:8686`), statystyki UI `/stats` i natywne metryki Prometheus `/metrics`. |
+| `vector-1 / 2 / 3` | `timberio/vector:0.63.0-alpine` | `8686` / `8687` / `8688` | Klaster **3 agregatorów parsujących** (VRL, `pipeline.aggregator_node`, dynamiczny routing Data Streamów `prod`/`uat`, `prometheus_exporter` na `:9598`). |
+| `opensearch` + `init` + `dashboards` | `opensearch:3.10.1` + `dashboards:3.10.0` | `9200`, `5601` | 2 Data Streamy (`logs-oracle.log4plsql-prod`, `logs-oracle.log4plsql-uat`) + UI Discover. |
+| `prometheus` + `metrics-bridge` + `grafana` | `prometheus:v3.2.1` + `grafana:11.5.2` | `9092`, `3000` | Pełny monitoring z gotowymi dashboardami: **Lab Overview** (porównanie Java Poller vs Logstash, podział ruchu HAProxy na 3 Vectory, OpenSearch) oraz **Java Poller Deep Dive** (WAL, Circuit Breakers, per-PDB EPS i błędy). |
 
 ---
 
@@ -99,13 +88,21 @@ W labie zastosowano **HTTP (`http` output z `json_batch` → Vector `http_server
 
 ### 1. Uruchomienie całego labu
 ```bash
+# Domyślnie: tryb 'both' (4 bazy przez Logstash + 4 bazy przez Java 21 Poller jednocześnie)
 ./start.sh
+
+# Tylko Java 21 Poller (wszystkie 8 baz PDB na 1 kontenerze Java!)
+./start.sh --poller java
+
+# Tylko Logstash (wszystkie 8 baz PDB na logstash-tier1 + logstash-tier2)
+./start.sh --poller logstash
 ```
-Skrypt automatycznie:
-1. Utworzy plik `.env` na bazie `.env.example` (jeśli jeszcze nie istnieje).
-2. Wygeneruje w kontenerze `python:3.12-slim` pliki konfiguracji obu Logstashy (`logstash/generated/tier1` i `tier2`) z `inventory/databases.json`.
-3. Zbuduje obrazy `logstash` (z `ojdbc11`) oraz `log-generator`, uruchomi cały stack (Oracle z 6 PDB, `logstash-tier1`, `logstash-tier2`, `vector`, `opensearch`, `opensearch-init`, `opensearch-dashboards`, `log-generator`) i poczeka na healthchecki.
-4. Utworzy w OpenSearch Index Template + 2 Data Streamy (`logs-oracle.log4plsql-prod` i `logs-oracle.log4plsql-uat`) oraz gotowy **Index Pattern** `logs-oracle.log4plsql-*` w OpenSearch Dashboards.
+Otwórz w przeglądarce:
+* **Grafana (gotowe dashboardy bez logowania)**: http://localhost:3000
+* **HAProxy Stats (podział ruchu na 3 Vectory)**: http://localhost:8404/stats
+* **OpenSearch Dashboards**: http://localhost:5601/app/discover
+* **Java 21 Poller status JSON**: http://localhost:8081/status
+* **Prometheus**: http://localhost:9092
 
 > Pierwsze uruchomienie trwa ok. 2–4 minuty (pobranie obrazów + inicjalizacja bazy Oracle). Kolejne starty zajmują ok. 30–60 s.
 
@@ -160,16 +157,16 @@ docker compose exec vector vector tap parse_log4plsql
 ```
 
 ### Podgląd plików NDJSON generowanych przez Vector
-* Wszystkie sparsowane logi: `output/parsed-logs.ndjson`
-* Wyłącznie błędy (`ERROR` / `FATAL`): `output/errors.ndjson`
+* Wszystkie sparsowane logi (osobny plik per węzeł Vectora): `output/parsed-vector-1.ndjson` .. `output/parsed-vector-3.ndjson`
+* Wyłącznie błędy (`ERROR` / `FATAL`): `output/errors-vector-1.ndjson` .. `output/errors-vector-3.ndjson`
 
 ```bash
-tail -f output/parsed-logs.ndjson
-tail -f output/errors.ndjson
+tail -f output/parsed-vector-*.ndjson
+tail -f output/errors-vector-*.ndjson
 ```
 
 ### Sterowanie ciągłym generatorem logów
-Generator uruchamia **6 niezależnych wątków** (po jednym na każdą bazę PDB z `inventory/databases.json` o zróżnicowanym EPS). Globalny mnożnik tempa ustawisz w `.env` (`GENERATOR_PACE_MULTIPLIER`).
+Generator uruchamia **8 niezależnych wątków** (po jednym na każdą bazę PDB z `inventory/databases.json` o zróżnicowanym EPS). Globalny mnożnik tempa ustawisz w `.env` (`GENERATOR_PACE_MULTIPLIER`).
 
 ```bash
 # Podgląd logów generatora
@@ -182,8 +179,8 @@ docker compose start log-generator
 # Jednorazowy burst na konkretną bazę (np. 2000 rekordów do PDB_ERP_PROD)
 docker compose exec log-generator python /app/generator.py --burst 2000 --db PDB_ERP_PROD
 
-# Jednorazowy burst rozłożony po równo na wszystkie 6 baz
-docker compose exec log-generator python /app/generator.py --burst 1200
+# Jednorazowy burst rozłożony po równo na wszystkie 8 baz
+docker compose exec log-generator python /app/generator.py --burst 1600
 ```
 
 ### Ręczne wstawienie własnego rekordu do wybranej PDB przez `PLOG`
@@ -226,10 +223,42 @@ Po każdej zmianie w `vector/vector.yaml` przetestuj reguły bez restartowania O
 ```bash
 ./scripts/test_vrl.sh
 ```
-Następnie przeładuj kontener Vectora:
+Następnie przeładuj węzły Vectora:
 ```bash
-docker compose restart vector
+docker compose restart vector-1 vector-2 vector-3
 ```
+
+---
+
+## Java 21 Poller (`java-poller/`)
+
+Lekka, bezframeworkowa implementacja pollera w **Java 21 LTS** (Virtual Threads + oficjalny `ojdbc11` + `HikariCP` + `Jackson` + `Micrometer`), zaprojektowana jako bezpośredni zamiennik Logstasha pod duże floty Oracle:
+
+* **Konfiguracja YAML (`java-poller/config/poller.yaml`)**: deklaratywne dziedziczenie `defaults → tiers → databases`, obsługa sekretów `${ENV_VAR}` oraz `file:/path/to/secret`, walidacja przy starcie i **hot-reload bez restartu** (`POST http://localhost:8081/admin/reload`).
+* **Trwały bufor wysyłki — Append-Only Segment WAL + atomowy `checkpoints.json`**:
+  * Ramki binarne w `wal/seg-XXXXXXXX.wal` (magic + `batchId` + **CRC32** + metadane + skompresowany payload **`gzip`**) z `fsync` na każdym zapisie — odporność na `SIGKILL`/OOM i bezpieczne obcinanie urwanej końcówki przy recovery.
+  * Atomowy plik `checkpoints.json` (`.tmp` → `fsync` → `ATOMIC_MOVE`) z dwoma kursorami: `fetchedId` (zapisany w WAL) i `ackedId` (potwierdzony `HTTP 200 OK` przez Vectora).
+  * Natychmiastowe kasowanie w pełni potwierdzonych segmentów (zero `VACUUM`), backpressure z histerezą (`85%` / `70%` limitu dyskowego) oraz **DLQ** (`dlq/`) dla *poison pills*.
+* **Obsługa błędów Oracle**: osobna pula `HikariCP` i Virtual Thread per PDB, twarde timeouty (`CONNECT_TIMEOUT=5s`, `ReadTimeout=15s`, `queryTimeout=15s`), exponential backoff dla błędów przejściowych (`ORA-01109` PDB closed, `ORA-12514`, sieć) oraz **natychmiastowa długa pauza dla `ORA-01017` / `ORA-28000`** (zapobiega zablokowaniu konta przez `FAILED_LOGIN_ATTEMPTS`).
+* **Obsługa awarii HAProxy i Vectora**: niezależny **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`) per endpoint, automatyczny failover z `primary` (`haproxy:8080`) na `fallback` (`vector-1/2/3:8080`) z powrotem na `primary` po recovery, DNS TTL `10 s` w JVM, automatyczny **split paczki na pół przy `HTTP 413`**, szanowanie `Retry-After` przy `429` oraz zrzut `400`/`422` do DLQ.
+* **Endpointy diagnostyczne (`:8081`)**: `/health/live`, `/health/ready`, `/status`, `/metrics` (Prometheus), `POST /admin/reload`.
+* **Zmierzone zużycie RAM w labie** (`./scripts/verify_pipeline.sh`): **`~184 MiB`** dla `java-poller` vs **`~1 512 MiB`** dla `logstash-tier1 + logstash-tier2` (~8× mniej RAM-u przy większej liczbie obsłużonych zdarzeń).
+
+---
+
+## Monitoring (Prometheus + Grafana + HAProxy Stats)
+
+Wszystkie komponenty są automatycznie podpięte do **Prometheusa** (`http://localhost:9092`) i zwizualizowane w **Grafanie** (`http://localhost:3000`, bez logowania):
+
+1. **Lab Overview (`01-lab-overview.json`)** *(domyślny ekran startowy Grafany)*:
+   * Porównanie **EPS** i zużycia **JVM Heap**: `java-poller` vs `logstash-tier1` vs `logstash-tier2` vs `opensearch`.
+   * Rozkład ruchu **HAProxy** na 3 węzły `vector-1`, `vector-2`, `vector-3` (równomierne ~33%/33%/33% dzięki `option http-server-close` i `balance roundrobin`).
+   * Liczba dokumentów w OpenSearch Data Streams w podziale na bazę PDB, kolektor i węzeł Vectora.
+2. **Java 21 Poller — Deep Dive (`02-java-poller-deep-dive.json`)**:
+   * Stan bufora Segment WAL (bajty na dysku, kolejka paczek/zdarzeń, backpressure, DLQ).
+   * Stan Circuit Breakerów i wykres `poller_vector_requests_total` w podziale na `primary` (HAProxy) vs `fallback` (bezpośrednie Vectory) — idealny do obserwacji testu `./scripts/simulate_haproxy_outage.sh`.
+   * Per-PDB status (`poller_db_up`), EPS, średnia latencja zapytań Oracle oraz błędy wg kategorii (`transient` / `auth` / `schema`).
+3. **HAProxy Stats UI**: http://localhost:8404/stats (live podgląd healthchecków `vector-1/2/3` i kolejek).
 
 ---
 
@@ -237,11 +266,11 @@ docker compose restart vector
 
 Lab zapisuje zdarzenia do natywnego **Data Streamu** OpenSearch zamiast do zwykłych indeksów dziennych:
 
-* **Konwencja nazewnictwa i dynamiczny routing**: `<type>-<dataset>-<namespace>` z `namespace: "{{ oracle.env }}"` → automatyczny podział na **`logs-oracle.log4plsql-prod`** (4 bazy `prod`) oraz **`logs-oracle.log4plsql-uat`** (2 bazy `uat`) w `vector/vector.yaml` (`mode: data_stream`).
+* **Konwencja nazewnictwa i dynamiczny routing**: `<type>-<dataset>-<namespace>` z `namespace: "{{ oracle.env }}"` → automatyczny podział na **`logs-oracle.log4plsql-prod`** (6 baz `prod`) oraz **`logs-oracle.log4plsql-uat`** (2 bazy `uat`) w `vector/vector.yaml` (`mode: data_stream`).
 * **Index Template (`opensearch/index-template.json`)**: dopasowany wzorcem `logs-oracle.log4plsql-*`, z blokiem `"data_stream": { "timestamp_field": { "name": "@timestamp" } }` oraz jawnym mapowaniem pól (`@timestamp` jako `date`, `oracle.source_db`/`oracle.env`/`pipeline.collector_instance`/`log.level`/`parse_format` jako `keyword`, `oracle.tlog_id` jako `long`).
 * **Kolejność inicjalizacji (`opensearch-init`)**: jednorazowy kontener `opensearch-init` wgrywa szablon i tworzy oba Data Streamy **zanim** wystartuje Vector (`condition: service_completed_successfully`). Gwarantuje to, że OpenSearch nie utworzy zwykłego indeksu przez auto-creation.
 * **Indeksy bazowe i rollover**: dokumenty trafiają do ukrytych indeksów bazowych `.ds-logs-oracle.log4plsql-prod-000001` oraz `.ds-logs-oracle.log4plsql-uat-000001`. Na produkcji rollover i retencję kontroluje polityka **ISM (Index State Management)**.
-* **Semantyka append-only (`create`) i brak kolizji `doc_id`**: wszystkie 6 baz PDB ma własne sekwencje `SQ_STLOG` od `1`, więc Vector buduje unikalne `doc_id = <SOURCE_DB>-tlog-<ID>` (np. `PDB_ERP_PROD-tlog-42`, `PDB_PAY_PROD-tlog-42`), a o brak duplikatów dba osobny plik stanu `last_run_<db>.yml` dla każdej bazy.
+* **Semantyka append-only (`create`) i brak kolizji `doc_id`**: wszystkie 8 baz PDB ma własne sekwencje `SQ_STLOG` od `1`, więc Vector buduje unikalne `doc_id = <SOURCE_DB>-tlog-<ID>` (np. `PDB_ERP_PROD-tlog-42`, `PDB_PAY_PROD-tlog-42`), a o brak duplikatów dbają osobne checkpointy (`last_run_<db>.yml` w Logstashu / `checkpoints.json` w Java Pollerze).
 
 ---
 
@@ -262,11 +291,22 @@ Scheduling jest realizowany **wewnątrz pluginu `logstash-input-jdbc`** za pomoc
 
 ## Scenariusze testowe warte sprawdzenia
 
-### 1. Symulacja awarii / okna serwisowego 1 bazy (izolacja i auto-odzyskiwanie)
+### 1. Symulacja awarii HAProxy (failover Java Pollera na węzły Vectora + powrót na primary)
+```bash
+./scripts/simulate_haproxy_outage.sh
+```
+Zatrzymuje kontener `haproxy`, pokazuje natychmiastowe otwarcie Circuit Breakera na `primary` i przełączenie Java Pollera na `fallback` (`vector-1/2/3`), a po ponownym starcie `haproxy` automatyczny powrót ruchu na primary (widoczny na żywo na wykresie *Vector HTTP Requests by Role* w Grafanie).
+
+### 2. Symulacja awarii / okna serwisowego 1 bazy (izolacja i auto-odzyskiwanie)
 ```bash
 ./scripts/simulate_db_outage.sh
 ```
-Zamyka jedną bazę (`PDB_ARCH_UAT`) w `logstash-tier2`, potwierdza że pozostałe 3 bazy we wspólnym pipeline'ie (`WMS`, `CRM`, `RPT`) oraz obie bazy z `logstash-tier1` nadal przesyłają logi bez przerwy (dzięki `CONNECT_TIMEOUT=5`), a następnie otwiera `PDB_ARCH_UAT` i weryfikuje jej automatyczny powrót.
+
+### 3. Testy jednostkowe i integracyjne (Java JUnit 5 + Vector VRL)
+```bash
+./scripts/test_java_poller.sh   # 8 testów JUnit 5: Segment WAL recovery, CRC, backpressure, 503 failover, 413 split, 400 DLQ, ORA-01017
+./scripts/test_vrl.sh           # 4 testy VRL Vectora
+```
 
 ### 2. Restart jednej instancji Logstasha bez wpływu na drugą i bez duplikatów
 ```bash

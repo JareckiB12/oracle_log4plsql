@@ -1,5 +1,6 @@
 .env
 output/*.ndjson
 output/*.log
+java-poller/target/
 __pycache__/
 *.pyc

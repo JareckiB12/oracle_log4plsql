@@ -1,3 +1,24 @@
+x-vector-common: &vector-common
+  image: timberio/vector:0.63.0-alpine
+  restart: unless-stopped
+  depends_on:
+    opensearch:
+      condition: service_healthy
+    opensearch-init:
+      condition: service_completed_successfully
+  command: ["--config", "/etc/vector/vector.yaml"]
+  volumes:
+    - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
+    - ./output:/var/log/vector-output
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8686/health | grep -q '\"ok\":true'"]
+    interval: 5s
+    timeout: 3s
+    retries: 15
+    start_period: 5s
+  networks:
+    - loglab-net
+
 services:
   oracle:
     image: gvenzl/oracle-free:23-slim-faststart
@@ -16,7 +37,7 @@ services:
       test: ["CMD", "healthcheck.sh"]
       interval: 10s
       timeout: 5s
-      retries: 45
+      retries: 60
       start_period: 30s
     networks:
       - loglab-net
@@ -108,24 +129,49 @@ services:
     networks:
       - loglab-net
 
-  vector:
-    image: timberio/vector:0.63.0-alpine
-    container_name: loglab-vector
+  # --- Klaster 3 agregatorów Vector za HAProxy ---
+  vector-1:
+    <<: *vector-common
+    container_name: loglab-vector-1
+    environment:
+      VECTOR_NODE_ID: "vector-1"
+    ports:
+      - "${VECTOR1_API_PORT:-8686}:8686"
+
+  vector-2:
+    <<: *vector-common
+    container_name: loglab-vector-2
+    environment:
+      VECTOR_NODE_ID: "vector-2"
+    ports:
+      - "${VECTOR2_API_PORT:-8687}:8686"
+
+  vector-3:
+    <<: *vector-common
+    container_name: loglab-vector-3
+    environment:
+      VECTOR_NODE_ID: "vector-3"
+    ports:
+      - "${VECTOR3_API_PORT:-8688}:8686"
+
+  haproxy:
+    image: haproxy:3.1-alpine
+    container_name: loglab-haproxy
     restart: unless-stopped
     depends_on:
-      opensearch:
+      vector-1:
         condition: service_healthy
-      opensearch-init:
-        condition: service_completed_successfully
-    command: ["--config", "/etc/vector/vector.yaml"]
+      vector-2:
+        condition: service_healthy
+      vector-3:
+        condition: service_healthy
     ports:
-      - "${VECTOR_HTTP_PORT:-8080}:8080"
-      - "${VECTOR_API_PORT:-8686}:8686"
+      - "${HAPROXY_INGEST_PORT:-8080}:8080"
+      - "${HAPROXY_STATS_PORT:-8404}:8404"
     volumes:
-      - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
-      - ./output:/var/log/vector-output
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8686/health | grep -q '\"ok\":true'"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8404/stats >/dev/null"]
       interval: 5s
       timeout: 3s
       retries: 15
@@ -133,7 +179,9 @@ services:
     networks:
       - loglab-net
 
+  # --- Kolektory: profil 'logstash' lub 'both' ---
   logstash-tier1:
+    profiles: ["logstash", "both"]
     build:
       context: ./logstash
     image: oracle-log4plsql-logstash:latest
@@ -142,13 +190,13 @@ services:
     depends_on:
       oracle:
         condition: service_healthy
-      vector:
+      haproxy:
         condition: service_healthy
     environment:
       LS_JAVA_OPTS: "-Xms512m -Xmx512m"
       ORACLE_RO_USER: "LOGSTASH_RO"
       ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
-      VECTOR_URL: "http://vector:8080/oracle/log4plsql"
+      VECTOR_URL: "http://haproxy:8080/oracle/log4plsql"
     ports:
       - "${LOGSTASH_TIER1_API_PORT:-9601}:9600"
     volumes:
@@ -166,6 +214,7 @@ services:
       - loglab-net
 
   logstash-tier2:
+    profiles: ["logstash", "both"]
     build:
       context: ./logstash
     image: oracle-log4plsql-logstash:latest
@@ -174,13 +223,13 @@ services:
     depends_on:
       oracle:
         condition: service_healthy
-      vector:
+      haproxy:
         condition: service_healthy
     environment:
       LS_JAVA_OPTS: "-Xms512m -Xmx512m"
       ORACLE_RO_USER: "LOGSTASH_RO"
       ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
-      VECTOR_URL: "http://vector:8080/oracle/log4plsql"
+      VECTOR_URL: "http://haproxy:8080/oracle/log4plsql"
     ports:
       - "${LOGSTASH_TIER2_API_PORT:-9602}:9600"
     volumes:
@@ -197,11 +246,115 @@ services:
     networks:
       - loglab-net
 
+  # --- Kolektor: profil 'java' lub 'both' ---
+  java-poller:
+    profiles: ["java", "both"]
+    build:
+      context: ./java-poller
+    image: oracle-log4plsql-java-poller:latest
+    container_name: loglab-java-poller
+    restart: unless-stopped
+    depends_on:
+      oracle:
+        condition: service_healthy
+      haproxy:
+        condition: service_healthy
+    environment:
+      POLLER_CONFIG: "/etc/poller/poller.yaml"
+      ORACLE_RO_PASSWORD: ${LOGSTASH_DB_PASSWORD:-LogstashRoPass123}
+    ports:
+      - "${JAVA_POLLER_PORT:-8081}:8081"
+    volumes:
+      - ./java-poller/config/poller.yaml:/etc/poller/poller.yaml:ro
+      - java-poller-data:/var/lib/poller
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/health/live | grep -q 'UP'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - loglab-net
+
+  # --- Monitoring: Metrics Bridge + Prometheus + Grafana ---
+  metrics-bridge:
+    image: python:3.12-slim
+    container_name: loglab-metrics-bridge
+    restart: unless-stopped
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    command: ["python3", "-u", "/app/exporter.py"]
+    environment:
+      OPENSEARCH_URL: "http://opensearch:9200"
+      METRICS_PORT: "9105"
+    volumes:
+      - ./monitoring/metrics-bridge/exporter.py:/app/exporter.py:ro
+    networks:
+      - loglab-net
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: loglab-prometheus
+    restart: unless-stopped
+    depends_on:
+      haproxy:
+        condition: service_healthy
+      metrics-bridge:
+        condition: service_started
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=24h"
+    ports:
+      - "${PROMETHEUS_PORT:-9092}:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    networks:
+      - loglab-net
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: loglab-grafana
+    restart: unless-stopped
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/01-lab-overview.json"
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health | grep -q 'ok'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - loglab-net
+
 volumes:
   oracle-data:
   opensearch-data:
   logstash-tier1-state:
   logstash-tier2-state:
+  java-poller-data:
+  prometheus-data:
+  grafana-data:
 
 networks:
   loglab-net:

@@ -1,0 +1,139 @@
+{
+  "uid": "oracle-log4plsql-overview",
+  "title": "Oracle log4plsql Lab — Overview (Pollers, HAProxy, 3x Vector, OpenSearch)",
+  "tags": ["oracle", "log4plsql", "java-poller", "logstash", "haproxy", "vector", "opensearch"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "OpenSearch Cluster Status",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "opensearch_cluster_status", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "RED", "color": "red" }, "1": { "text": "YELLOW", "color": "yellow" }, "2": { "text": "GREEN", "color": "green" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "OpenSearch Total Docs (Data Streams)",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(opensearch_data_stream_docs_count)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Java Poller: Oracle DBs UP",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(poller_db_up)", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Logstash Instances UP",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(logstash_up)", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Vectors UP behind HAProxy",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "haproxy_backend_active_servers{proxy=\"vector_cluster\"}", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Java Poller WAL Buffer (Queued Events)",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "poller_buffer_queued_events", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Throughput (EPS): Java Poller vs Logstash Tier 1 & Tier 2",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(rate(poller_events_sent_total[1m]))", "legendFormat": "java-poller (sent)", "refId": "A" },
+        { "expr": "sum by (instance) (rate(logstash_pipeline_events_out_total[1m]))", "legendFormat": "{{instance}} (out)", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "JVM Heap Memory Comparison: Java Poller vs Logstash vs OpenSearch",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum(jvm_memory_used_bytes{job=\"java-poller\",area=\"heap\"})", "legendFormat": "java-poller heap", "refId": "A" },
+        { "expr": "logstash_jvm_heap_used_bytes", "legendFormat": "{{instance}} heap", "refId": "B" },
+        { "expr": "opensearch_jvm_heap_used_bytes", "legendFormat": "opensearch heap", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "HAProxy Traffic Distribution across 3 Vector Nodes (HTTP req/s)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (server) (rate(haproxy_server_http_responses_total{proxy=\"vector_cluster\"}[1m]))", "legendFormat": "{{server}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "3x Vector Nodes: Events Received & Sent to OpenSearch (EPS)",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "sum by (instance) (rate(vector_component_received_events_total{component_id=\"logstash_http\"}[1m]))", "legendFormat": "{{instance}} in", "refId": "A" },
+        { "expr": "sum by (instance) (rate(vector_component_sent_events_total{component_id=\"opensearch_all\"}[1m]))", "legendFormat": "{{instance}} -> opensearch", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 11,
+      "type": "bargauge",
+      "title": "OpenSearch Docs by Oracle PDB",
+      "gridPos": { "x": 0, "y": 20, "w": 10, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "opensearch_source_db_docs_count", "legendFormat": "{{source_db}}", "refId": "A" }]
+    },
+    {
+      "id": 12,
+      "type": "bargauge",
+      "title": "OpenSearch Docs by Collector (Java Poller vs Logstash)",
+      "gridPos": { "x": 10, "y": 20, "w": 7, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "opensearch_collector_docs_count", "legendFormat": "{{collector}}", "refId": "A" }]
+    },
+    {
+      "id": 13,
+      "type": "bargauge",
+      "title": "OpenSearch Docs by Vector Node (HAProxy Split)",
+      "gridPos": { "x": 17, "y": 20, "w": 7, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "opensearch_aggregator_node_docs_count", "legendFormat": "{{node}}", "refId": "A" }]
+    }
+  ]
+}
