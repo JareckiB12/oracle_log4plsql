@@ -47,15 +47,19 @@ public class ObservabilityServer implements AutoCloseable {
         });
 
         server.createContext("/status", ex -> {
+            Map<String, Object> buf = new LinkedHashMap<>();
+            buf.put("queued_batches", bufferStore.getQueuedBatchCount());
+            buf.put("queued_events", bufferStore.getQueuedEventCount());
+            buf.put("ram_cached_payloads", bufferStore.getRamCachedPayloadCount());
+            buf.put("oldest_batch_age_sec", bufferStore.getOldestBatchAgeSeconds());
+            buf.put("disk_bytes", bufferStore.getDiskBytes());
+            buf.put("disk_free_bytes", bufferStore.getDiskFreeBytes());
+            buf.put("backpressured", bufferStore.isBackpressured());
+            buf.put("dlq_batches", bufferStore.getDlqBatchCount());
+            buf.put("dlq_bytes", bufferStore.getDlqBytes());
+
             Map<String, Object> body = new LinkedHashMap<>();
-            body.put("buffer", Map.of(
-                    "queued_batches", bufferStore.getQueuedBatchCount(),
-                    "queued_events", bufferStore.getQueuedEventCount(),
-                    "ram_cached_payloads", bufferStore.getRamCachedPayloadCount(),
-                    "disk_bytes", bufferStore.getDiskBytes(),
-                    "backpressured", bufferStore.isBackpressured(),
-                    "dlq_batches", bufferStore.getDlqBatchCount()
-            ));
+            body.put("buffer", buf);
             body.put("sender", sender.statusSnapshot());
             body.put("databases", pollerManager.statusSnapshots());
             sendJson(ex, 200, body);
@@ -84,11 +88,56 @@ public class ObservabilityServer implements AutoCloseable {
                 sendJson(ex, 400, Map.of("status", "error", "message", String.valueOf(e.getMessage())));
             }
         });
+
+        server.createContext("/admin/dlq/replay", ex -> {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, Map.of("error", "Use POST /admin/dlq/replay"));
+                return;
+            }
+            try {
+                String dbFilter = extractQueryParam(ex.getRequestURI().getQuery(), "db");
+                Map<String, Object> result = bufferStore.replayDlq(dbFilter);
+                sendJson(ex, 200, result);
+            } catch (Exception e) {
+                log.error("DLQ replay nieudany", e);
+                sendJson(ex, 500, Map.of("status", "error", "message", String.valueOf(e.getMessage())));
+            }
+        });
+
+        server.createContext("/admin/dlq", ex -> {
+            if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, Map.of("error", "Use GET /admin/dlq"));
+                return;
+            }
+            try {
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("dlq_batches", bufferStore.getDlqBatchCount());
+                resp.put("dlq_bytes", bufferStore.getDlqBytes());
+                resp.put("items", bufferStore.listDlq());
+                sendJson(ex, 200, resp);
+            } catch (Exception e) {
+                log.error("Błąd odczytu DLQ", e);
+                sendJson(ex, 500, Map.of("status", "error", "message", String.valueOf(e.getMessage())));
+            }
+        });
+    }
+
+    private static String extractQueryParam(String query, String key) {
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        for (String pair : query.split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx > 0 && pair.substring(0, idx).equalsIgnoreCase(key)) {
+                return pair.substring(idx + 1).trim();
+            }
+        }
+        return null;
     }
 
     public void start() {
         server.start();
-        log.info("ObservabilityServer nasłuchuje na porcie {} (/health/live, /health/ready, /status, /metrics, /admin/reload)",
+        log.info("ObservabilityServer nasłuchuje na porcie {} (/health/live, /health/ready, /status, /metrics, /admin/reload, /admin/dlq, /admin/dlq/replay)",
                 server.getAddress().getPort());
     }
 

@@ -137,6 +137,30 @@
         { "expr": "sum(jvm_memory_committed_bytes{job=\"java-poller\",area=\"heap\"})", "legendFormat": "heap committed", "refId": "B" }
       ],
       "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Per-PDB Ingestion Lag & Oldest Unacked Batch Age (s)",
+      "gridPos": { "x": 0, "y": 27, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "poller_db_lag_seconds", "legendFormat": "Lag {{db}}", "refId": "A" },
+        { "expr": "poller_buffer_oldest_batch_age_seconds", "legendFormat": "Oldest unacked batch age", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "WAL Partition Free Space & DLQ Bytes",
+      "gridPos": { "x": 12, "y": 27, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "poller_buffer_disk_free_bytes", "legendFormat": "Disk free bytes", "refId": "A" },
+        { "expr": "poller_buffer_dlq_bytes", "legendFormat": "DLQ bytes", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
     }
   ]
 }

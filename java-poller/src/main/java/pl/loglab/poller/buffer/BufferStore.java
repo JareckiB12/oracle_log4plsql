@@ -1,6 +1,7 @@
 package pl.loglab.poller.buffer;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -44,13 +45,23 @@ public interface BufferStore extends AutoCloseable {
 
     long getDiskBytes();
 
+    long getDiskFreeBytes();
+
     int getQueuedBatchCount();
 
     long getQueuedEventCount();
 
     int getRamCachedPayloadCount();
 
+    double getOldestBatchAgeSeconds();
+
     long getDlqBatchCount();
+
+    long getDlqBytes();
+
+    List<Map<String, Object>> listDlq() throws IOException;
+
+    Map<String, Object> replayDlq(String dbFilter) throws IOException;
 
     Map<String, CheckpointStore.DbCheckpoint> getCheckpointsSnapshot();
 

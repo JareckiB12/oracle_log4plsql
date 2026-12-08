@@ -37,13 +37,18 @@ Dokument zawiera pełną listę uwag z niezależnego code review komponentu `jav
 
 ---
 
-## Etap 3 — Hardening i ulepszenia produkcyjne (do wdrożenia opcjonalnie później)
+## Etap 3 — Hardening i ulepszenia operacyjne
 
-| Kategoria | Pozycja |
-|---|---|
-| 🔒 Bezpieczeństwo | Token autoryzacji dla `POST /admin/reload` (lub osobny listener na `127.0.0.1`), TLS/TCPS dla Oracle i Vectora, ograniczenie szczegółów błędów w `/status`. |
-| 💡 Oracle / HikariCP | `oracle.jdbc.v$session.program=java-poller`, usunięcie `connectionTestQuery` na rzecz `Connection.isValid()`, `readOnly=true`, `keepaliveTime`, jawna konwersja `ldate` do UTC. |
-| 💡 Observability & DLQ | Metryki lag w sekundach per baza, wiek najstarszej niepotwierdzonej paczki, wolne miejsce na dysku, narzędzie `/admin/dlq/replay`, logi w formacie JSON (`logstash-logback-encoder`), group commit `fsync`, kwarantanna uszkodzonego segmentu WAL, testy integracyjne z Testcontainers. |
+| Kategoria | Pozycja | Decyzja / szczegóły | Status |
+|---|---|---|---|
+| 💡 Oracle / HikariCP | Identyfikacja sesji w `V$SESSION` (`v$session.program=java-poller`, `v$session.module=log4plsql-poller`) | Dodano właściwości JDBC w `DbPollerWorker.ensureDataSource()`. | ✅ Wdrożone (Etap 3) |
+| 💡 Oracle / HikariCP | Natywny `Connection.isValid()`, `readOnly=true`, `keepaliveTime=60s` | Usunięto `connectionTestQuery("SELECT 1 FROM DUAL")`, ustawiono `readOnly(true)` i `keepaliveTime(60_000L)`. | ✅ Wdrożone (Etap 3) |
+| 💡 Oracle / HikariCP | Jawna konwersja `LDATE` do UTC | Dodano `dbTimezone` (`AUTO` -> `TO_CHAR(SYSTIMESTAMP, 'TZH:TZM')` lub jawna strefa np. `Europe/Warsaw`) + `SYS_EXTRACT_UTC(FROM_TZ(...))`. | ✅ Wdrożone (Etap 3) |
+| 💡 Observability | Metryki lag per baza, wiek najstarszej paczki, wolne miejsce na dysku, rozmiar DLQ | Dodano `poller_db_lag_seconds`, `poller_buffer_oldest_batch_age_seconds`, `poller_buffer_disk_free_bytes`, `poller_buffer_dlq_bytes`, wliczono `dlqBytes` w backpressure oraz dodano panele w Grafanie (`02-java-poller-deep-dive.json`). | ✅ Wdrożone (Etap 3) |
+| 💡 DLQ & WAL | Inspekcja/replay DLQ oraz kwarantanna uszkodzonego segmentu WAL | Dodano `GET /admin/dlq`, `POST /admin/dlq/replay[?db=...]` oraz kopiowanie uszkodzonego segmentu do `dataDir/quarantine/` przed `truncate`. | ✅ Wdrożone (Etap 3) |
+| 💡 Logowanie | Strukturalne logi JSON (`logstash-logback-encoder`) + skracanie `last_error` w `/status` | Dodano `STDOUT_JSON` (aktywowany przez `POLLER_LOG_APPENDER=STDOUT_JSON`, domyślnie czytelny `STDOUT_TEXT`) oraz limit 200 znaków w `conciseMessage`. | ✅ Wdrożone (Etap 3) |
+| 🔒 Bezpieczeństwo | Token autoryzacji dla `/admin/*`, TLS/TCPS dla Oracle i Vectora | Celowo pominięte w środowisku testowym/labowym (zgodnie z decyzją użytkownika). | ⏭️ Pominięte (lab) |
+| 💡 Wydajność / Testy | Group commit `fsync`, testy integracyjne z Testcontainers | Opcjonalnie na przyszłość — obecny model WAL osiąga >2 000 EPS przy ~4% CPU; w labie weryfikacja E2E na żywym Oracle 23ai + 3× Vector + OpenSearch. | ⏭️ Opcjonalne |
 
 ---
 

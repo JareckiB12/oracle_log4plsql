@@ -55,9 +55,12 @@ public class Main {
             Gauge.builder("poller_buffer_queued_batches", bufferStore, BufferStore::getQueuedBatchCount).register(metrics);
             Gauge.builder("poller_buffer_queued_events", bufferStore, BufferStore::getQueuedEventCount).register(metrics);
             Gauge.builder("poller_buffer_ram_cached_payloads", bufferStore, BufferStore::getRamCachedPayloadCount).register(metrics);
+            Gauge.builder("poller_buffer_oldest_batch_age_seconds", bufferStore, BufferStore::getOldestBatchAgeSeconds).register(metrics);
             Gauge.builder("poller_buffer_disk_bytes", bufferStore, BufferStore::getDiskBytes).register(metrics);
+            Gauge.builder("poller_buffer_disk_free_bytes", bufferStore, BufferStore::getDiskFreeBytes).register(metrics);
             Gauge.builder("poller_buffer_backpressure_active", bufferStore, b -> b.isBackpressured() ? 1.0 : 0.0).register(metrics);
             Gauge.builder("poller_buffer_dlq_batches", bufferStore, BufferStore::getDlqBatchCount).register(metrics);
+            Gauge.builder("poller_buffer_dlq_bytes", bufferStore, BufferStore::getDlqBytes).register(metrics);
 
             sender = new VectorHttpSender(config.vector, bufferStore, metrics);
             pollerManager = new PollerManager(configPath, config, bufferStore, metrics);

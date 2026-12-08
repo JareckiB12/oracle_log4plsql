@@ -211,4 +211,79 @@ class SegmentWalBufferStoreTest {
             assertEquals(2, gzFiles, "Oba pliki DLQ powinny istnieć niezależnie (bez nadpisania)");
         }
     }
+
+    @Test
+    void quarantinesCorruptedWalSegmentBeforeTruncating(@TempDir Path tempDir) throws Exception {
+        // Etap 3: uszkodzony segment WAL musi zostać skopiowany do quarantine/ przed truncate
+        PollerConfig.BufferConfig cfg = new PollerConfig.BufferConfig();
+        cfg.dataDir = tempDir.toString();
+
+        byte[] gz = VectorHttpSender.gzip("[{\"id\":10}]".getBytes(StandardCharsets.UTF_8));
+        try (SegmentWalBufferStore store = new SegmentWalBufferStore(cfg)) {
+            store.enqueue("PDB_PAY_PROD", "prod", "tier1", 0, 10, 10, 1, gz);
+        }
+
+        // Dopisz zepsutą ramkę z uszkodzonym CRC/magic na końcu seg-00000001.wal
+        Path seg1 = tempDir.resolve("wal").resolve("seg-00000001.wal");
+        Files.write(seg1, new byte[]{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x00, 0x01, 0x02, 0x03, 0x04,
+                0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10}, StandardOpenOption.APPEND);
+
+        try (SegmentWalBufferStore recovered = new SegmentWalBufferStore(cfg)) {
+            assertEquals(1, recovered.getQueuedBatchCount());
+            assertTrue(Files.isDirectory(tempDir.resolve("quarantine")));
+            try (Stream<Path> s = Files.list(tempDir.resolve("quarantine"))) {
+                long qFiles = s.filter(p -> p.getFileName().toString().contains("corrupt")).count();
+                assertEquals(1, qFiles, "Uszkodzony segment powinien trafić do katalogu quarantine/");
+            }
+        }
+    }
+
+    @Test
+    void listsAndReplaysDlqBatchesAndTracksDiskAndAgeMetrics(@TempDir Path tempDir) throws Exception {
+        // Etap 3: GET /admin/dlq, POST /admin/dlq/replay oraz metryki wieku paczki i wolnego miejsca
+        PollerConfig.BufferConfig cfg = new PollerConfig.BufferConfig();
+        cfg.dataDir = tempDir.toString();
+
+        byte[] gz1 = VectorHttpSender.gzip("[{\"id\":1}]".getBytes(StandardCharsets.UTF_8));
+        byte[] gz2 = VectorHttpSender.gzip("[{\"id\":2}]".getBytes(StandardCharsets.UTF_8));
+
+        try (SegmentWalBufferStore store = new SegmentWalBufferStore(cfg)) {
+            assertTrue(store.getDiskFreeBytes() > 0);
+            assertEquals(0.0, store.getOldestBatchAgeSeconds());
+
+            store.enqueue("PDB_PAY_PROD", "prod", "tier1", 0, 1, 1, 1, gz1);
+            store.enqueue("PDB_CRM_PROD", "prod", "tier2", 0, 2, 2, 1, gz2);
+            assertTrue(store.getOldestBatchAgeSeconds() >= 0.0);
+
+            QueuedBatch b1 = store.poll(1, TimeUnit.SECONDS);
+            QueuedBatch b2 = store.poll(1, TimeUnit.SECONDS);
+            assertNotNull(b1);
+            assertNotNull(b2);
+            store.moveToDlq(b1, "HTTP 400 test 1");
+            store.moveToDlq(b2, "HTTP 400 test 2");
+            assertEquals(2, store.getDlqBatchCount());
+            assertTrue(store.getDlqBytes() > 0);
+            assertEquals(2, store.listDlq().size());
+
+            // Replay tylko dla PDB_PAY_PROD
+            var partial = store.replayDlq("PDB_PAY_PROD");
+            assertEquals(1, partial.get("replayed_batches"));
+            assertEquals(1, partial.get("skipped"));
+            assertEquals(1, store.getDlqBatchCount());
+            assertEquals(1, store.getQueuedBatchCount());
+
+            QueuedBatch replayed1 = store.poll(1, TimeUnit.SECONDS);
+            assertNotNull(replayed1);
+            assertEquals("PDB_PAY_PROD", replayed1.dbName());
+            assertArrayEquals(gz1, store.loadPayload(replayed1));
+            store.ack(replayed1);
+
+            // Replay pozostałych
+            var rest = store.replayDlq(null);
+            assertEquals(1, rest.get("replayed_batches"));
+            assertEquals(0, store.getDlqBatchCount());
+            assertEquals(0, store.getDlqBytes());
+            assertEquals(1, store.getQueuedBatchCount());
+        }
+    }
 }

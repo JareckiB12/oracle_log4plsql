@@ -53,6 +53,7 @@ public class PollerConfig {
         public int transientMaxBackoffSec = 60;
         public int authBackoffSec = 900;
         public int schemaBackoffSec = 300;
+        public String dbTimezone = "AUTO"; // AUTO (offset SYSTIMESTAMP) lub jawna strefa np. UTC / Europe/Warsaw
     }
 
     public static class TierConfig {
@@ -78,6 +79,7 @@ public class PollerConfig {
         public String username;
         public String password;
         public String onSequenceReset;
+        public String dbTimezone;
     }
 
     public record ResolvedDbConfig(
@@ -103,7 +105,8 @@ public class PollerConfig {
             int transientInitialBackoffSec,
             int transientMaxBackoffSec,
             int authBackoffSec,
-            int schemaBackoffSec
+            int schemaBackoffSec,
+            String dbTimezone
     ) {
         public String jdbcUrl() {
             int connSec = Math.max(1, connectTimeoutMs / 1000);
@@ -127,7 +130,8 @@ public class PollerConfig {
                     + ", jitterOffsetSec=" + jitterOffsetSec
                     + ", username=" + username
                     + ", password=***"
-                    + ", onSequenceReset=" + onSequenceReset + "]";
+                    + ", onSequenceReset=" + onSequenceReset
+                    + ", dbTimezone=" + dbTimezone + "]";
         }
     }
 }

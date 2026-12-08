@@ -54,7 +54,7 @@ Wszystkie komponenty (łącznie z ciągłym generatorem logów, sterownikiem `oj
 |---|---|---|---|
 | `oracle` | `gvenzl/oracle-free:23-slim-faststart` | `1521` | 1 kontener CDB hostujący **8 niezależnych baz PDB** (każda z własnym `TLOG`, `SQ_STLOG` od `1`, `PLOG`, `LOGSTASH_RO`). |
 | `log-generator` | `python:3.12-slim` + `oracledb` | — | 8-wątkowy generator ciągłego ruchu o zróżnicowanym EPS (z `inventory/databases.json`). |
-| `java-poller` | **Java 21 + Virtual Threads + `ojdbc11`** | `8081` | Lekki poller z trwałym buforem **Append-Only Segment WAL** + atomowym `checkpoints.json` (`fetched_id` / `acked_id`), failoverem HAProxy → `vector-1/2/3`, split `413`, DLQ, `ORA-01017` auth-pause, `/status`, `/metrics`, `/admin/reload`. |
+| `java-poller` | **Java 21 + Virtual Threads + `ojdbc11`** | `8081` | Lekki poller z trwałym buforem **Append-Only Segment WAL** (hybrydowy RAM/dysk + kwarantanna uszkodzonych segmentów) i atomowym `checkpoints.json` (`fetched_id` / `acked_id` / `epoch`), failoverem HAProxy → `vector-1/2/3`, split `413`, DLQ + replay, `ORA-01017` auth-pause, `/status`, `/metrics`, `/admin/reload`, `/admin/dlq`. |
 | `logstash-tier1/2` | `logstash:9.5.7` + `ojdbc11` | `9601` / `9602` | Dwie instancje Logstasha (dedykowane pipeline'y Tier 1 + wspólny pipeline Tier 2/3) do porównania z Java Pollerem. |
 | `haproxy` | `haproxy:3.1-alpine` | `8080`, `8404` | Load balancer HTTP (`roundrobin`, aktywne healthchecki `/health` na `:8686`), statystyki UI `/stats` i natywne metryki Prometheus `/metrics`. |
 | `vector-1 / 2 / 3` | `timberio/vector:0.63.0-alpine` | `8686` / `8687` / `8688` | Klaster **3 agregatorów parsujących** (VRL, `pipeline.aggregator_node`, dynamiczny routing Data Streamów `prod`/`uat`, `prometheus_exporter` na `:9598`). |
@@ -232,17 +232,21 @@ docker compose restart vector-1 vector-2 vector-3
 
 ## Java 21 Poller (`java-poller/`)
 
-Lekka, bezframeworkowa implementacja pollera w **Java 21 LTS** (Virtual Threads + oficjalny `ojdbc11` + `HikariCP` + `Jackson` + `Micrometer`), zaprojektowana jako bezpośredni zamiennik Logstasha pod duże floty Oracle:
+Lekka, bezframeworkowa implementacja pollera w **Java 21 LTS** (Virtual Threads + oficjalny `ojdbc11` + `HikariCP` + `Jackson` + `Micrometer`), zaprojektowana jako bezpośredni zamiennik Logstasha pod duże floty Oracle. Pełna dokumentacja audytu bezpieczeństwa i wdrożonych poprawek (Etapy 1–3) znajduje się w [`docs/java-poller-review.md`](docs/java-poller-review.md).
 
-* **Konfiguracja YAML (`java-poller/config/poller.yaml`)**: deklaratywne dziedziczenie `defaults → tiers → databases`, obsługa sekretów `${ENV_VAR}` oraz `file:/path/to/secret`, walidacja przy starcie i **hot-reload bez restartu** (`POST http://localhost:8081/admin/reload`).
+* **Konfiguracja YAML (`java-poller/config/poller.yaml`)**: deklaratywne dziedziczenie `defaults → tiers → databases`, obsługa sekretów `${ENV_VAR}` (fail-fast przy braku zmiennej) oraz `file:/path/to/secret`, ścisła walidacja (`FAIL_ON_UNKNOWN_PROPERTIES`, nazwy baz, zakresy, deterministyczny jitter), opcjonalna strefa czasowa bazy `dbTimezone` (`AUTO` lub IANA, np. `Europe/Warsaw`) oraz **bezpieczny hot-reload bez restartu** (`POST http://localhost:8081/admin/reload` z oczekiwaniem na zakończenie starego workera i czyszczeniem metryk).
 * **Trwały bufor wysyłki — Append-Only Segment WAL + atomowy `checkpoints.json`**:
-  * Ramki binarne w `wal/seg-XXXXXXXX.wal` (magic + `batchId` + **CRC32** + metadane + skompresowany payload **`gzip`**) z `fsync` na każdym zapisie — odporność na `SIGKILL`/OOM i bezpieczne obcinanie urwanej końcówki przy recovery.
-  * Atomowy plik `checkpoints.json` (`.tmp` → `fsync` → `ATOMIC_MOVE`) z dwoma kursorami: `fetchedId` (zapisany w WAL) i `ackedId` (potwierdzony `HTTP 200 OK` przez Vectora).
-  * Natychmiastowe kasowanie w pełni potwierdzonych segmentów (zero `VACUUM`), backpressure z histerezą (`85%` / `70%` limitu dyskowego) oraz **DLQ** (`dlq/`) dla *poison pills*.
-* **Obsługa błędów Oracle**: osobna pula `HikariCP` i Virtual Thread per PDB, twarde timeouty (`CONNECT_TIMEOUT=5s`, `ReadTimeout=15s`, `queryTimeout=15s`), exponential backoff dla błędów przejściowych (`ORA-01109` PDB closed, `ORA-12514`, sieć) oraz **natychmiastowa długa pauza dla `ORA-01017` / `ORA-28000`** (zapobiega zablokowaniu konta przez `FAILED_LOGIN_ATTEMPTS`).
-* **Obsługa awarii HAProxy i Vectora**: niezależny **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`) per endpoint, automatyczny failover z `primary` (`haproxy:8080`) na `fallback` (`vector-1/2/3:8080`) z powrotem na `primary` po recovery, DNS TTL `10 s` w JVM, automatyczny **split paczki na pół przy `HTTP 413`**, szanowanie `Retry-After` przy `429` oraz zrzut `400`/`422` do DLQ.
-* **Endpointy diagnostyczne (`:8081`)**: `/health/live`, `/health/ready`, `/status`, `/metrics` (Prometheus), `POST /admin/reload`.
-* **Zmierzone zużycie RAM w labie** (`./scripts/verify_pipeline.sh`): **`~184 MiB`** dla `java-poller` vs **`~1 512 MiB`** dla `logstash-tier1 + logstash-tier2` (~8× mniej RAM-u przy większej liczbie obsłużonych zdarzeń).
+  * Ramki binarne w `wal/seg-XXXXXXXX.wal` (magic + monotoniczny `batchId` + **CRC32** + metadane + skompresowany payload **`gzip`**) z `fsync` na każdym zapisie, `ReentrantLock` (bez pinningu Virtual Threads na JDK 21) oraz automatycznym `truncate` po błędzie zapisu (`ENOSPC`).
+  * **Kwarantanna uszkodzonych segmentów**: przy wykryciu błędu nagłówka lub CRC podczas recovery oryginalny segment jest kopiowany do `quarantine/` zanim nastąpi `truncate`.
+  * **Hybrydowa kolejka RAM/dysk (`ramQueueCapacity`)**: payloady powyżej limitu są doczytywane z dysku WAL przy wysyłce, co chroni JVM przed OOM przy długim przestoju downstreamu.
+  * Atomowy plik `checkpoints.json` (`.tmp` → `fsync` → `ATOMIC_MOVE`) z `nextBatchId`, kursorami `fetchedId` / `ackedId` oraz numerem **epoki (`epoch`)** chroniącym przed cofaniem kursora przez spóźnione `ack` po `TRUNCATE`.
+  * Natychmiastowe kasowanie w pełni potwierdzonych segmentów, backpressure z histerezą (`85%` / `70%` limitu dyskowego z uwzględnieniem rozmiaru DLQ) oraz **DLQ** (`dlq/` z unikalnymi nazwami `CREATE_NEW` + `fsync`) i ręcznym **replayem** (`GET /admin/dlq`, `POST /admin/dlq/replay[?db=...]`).
+* **Obsługa Oracle i błędów**:
+  * Osobna pula `HikariCP` (`readOnly=true`, natywne `Connection.isValid()`, `keepaliveTime=60s`, identyfikacja w `V$SESSION` jako `PROGRAM = 'java-poller'`) i Virtual Thread per PDB; jawna konwersja `LDATE` do UTC (`SYS_EXTRACT_UTC(FROM_TZ(...))`); `NUMTODSINTERVAL(?, 'SECOND')` z zatrzymaniem kursora na pierwszym wierszu młodszym niż `commitLagSeconds` oraz limit rozmiaru paczki liczony przed kompresją `gzip` (`CountingOutputStream`).
+  * Twarde timeouty (`CONNECT_TIMEOUT=5s`, `ReadTimeout=15s`, `queryTimeout=15s`), exponential backoff dla błędów przejściowych (`ORA-01109` PDB closed, `ORA-12514`, sieć), stan **`HALTED`** przy `onSequenceReset: warn_and_halt` oraz **natychmiastowe zamknięcie puli HikariCP i długa pauza dla `ORA-01017` / `ORA-28000`** (całkowicie zatrzymuje logowania w tle i chroni przed blokadą konta `FAILED_LOGIN_ATTEMPTS`).
+* **Obsługa awarii HAProxy i Vectora**: niezależny **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`) per endpoint, automatyczny failover z `primary` (`haproxy:8080`) na `fallback` (`vector-1/2/3:8080`) z powrotem na `primary` po recovery, DNS TTL `10 s` w JVM, automatyczny **split paczki na pół przy `HTTP 413`** (z poprawnym `minId`/`maxId` i `ackSplitParent`), szanowanie `Retry-After` (limit 300 s) przy `429` oraz zrzut `400`/`422` do DLQ bez blokowania `HALF_OPEN`.
+* **Endpointy diagnostyczne (`:8081`) i logowanie**: `/health/live`, `/health/ready`, `/status`, `/metrics` (Prometheus: m.in. `poller_db_lag_seconds`, `poller_buffer_oldest_batch_age_seconds`, `poller_buffer_disk_free_bytes`, `poller_buffer_dlq_bytes`, `poller_buffer_ram_cached_payloads`), `POST /admin/reload`, `GET /admin/dlq`, `POST /admin/dlq/replay`. Opcjonalne logi strukturalne JSON przez zmienną `POLLER_LOG_APPENDER=STDOUT_JSON` (`logstash-logback-encoder`).
+* **Zmierzone zużycie RAM w labie** (`./scripts/verify_pipeline.sh`): **`~184–240 MiB`** dla `java-poller` vs **`~1 512–1 940 MiB`** dla `logstash-tier1 + logstash-tier2` (~8× mniej RAM-u i ~5,7× mniej CPU przy większej liczbie obsłużonych zdarzeń).
 
 ---
 
@@ -255,9 +259,9 @@ Wszystkie komponenty są automatycznie podpięte do **Prometheusa** (`http://loc
    * Rozkład ruchu **HAProxy** na 3 węzły `vector-1`, `vector-2`, `vector-3` (równomierne ~33%/33%/33% dzięki `option http-server-close` i `balance roundrobin`).
    * Liczba dokumentów w OpenSearch Data Streams w podziale na bazę PDB, kolektor i węzeł Vectora.
 2. **Java 21 Poller — Deep Dive (`02-java-poller-deep-dive.json`)**:
-   * Stan bufora Segment WAL (bajty na dysku, kolejka paczek/zdarzeń, backpressure, DLQ).
+   * Stan bufora Segment WAL (bajty na dysku, wolne miejsce na partycji, kolejka paczek/zdarzeń, wiek najstarszej niepotwierdzonej paczki, backpressure, DLQ).
    * Stan Circuit Breakerów i wykres `poller_vector_requests_total` w podziale na `primary` (HAProxy) vs `fallback` (bezpośrednie Vectory) — idealny do obserwacji testu `./scripts/simulate_haproxy_outage.sh`.
-   * Per-PDB status (`poller_db_up`), EPS, średnia latencja zapytań Oracle oraz błędy wg kategorii (`transient` / `auth` / `schema`).
+   * Per-PDB status (`poller_db_up`), lag w sekundach (`poller_db_lag_seconds`), EPS, średnia latencja zapytań Oracle oraz błędy wg kategorii (`transient` / `auth` / `schema` / `buffer`).
 3. **HAProxy — Load Balancer & Vector Cluster (`03-haproxy-cluster.json`)**:
    * Status frontendu `vector_ingest` i aktywnych serwerów `vector-1/2/3`, podział requestów round-robin, kody odpowiedzi `2xx/4xx/5xx`, średni czas odpowiedzi per backend, ruch sieciowy (Bytes In/Out), błędy/retry i głębokość kolejki.
 4. **Vector Cluster (3× Nodes) — Parsing, Buffers & OpenSearch Sink (`04-vector-cluster.json`)**:
@@ -334,7 +338,7 @@ Zatrzymuje kontener `haproxy`, pokazuje natychmiastowe otwarcie Circuit Breakera
 
 ### 3. Testy jednostkowe i integracyjne (Java JUnit 5 + Vector VRL)
 ```bash
-./scripts/test_java_poller.sh   # 8 testów JUnit 5: Segment WAL recovery, CRC, backpressure, 503 failover, 413 split, 400 DLQ, ORA-01017
+./scripts/test_java_poller.sh   # 16 testów JUnit 5: WAL recovery, kwarantanna CRC, monotoniczny batchId, epoki checkpointu, spill RAM, DLQ replay, 503 failover, HALF_OPEN 400, 413 split, ORA-01017, walidacja YAML
 ./scripts/test_vrl.sh           # 4 testy VRL Vectora
 ```
 

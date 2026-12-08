@@ -1,14 +1,21 @@
 <configuration>
-    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <appender name="STDOUT_TEXT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder>
             <pattern>%d{yyyy-MM-dd'T'HH:mm:ss.SSS'Z', UTC} %-5level [%thread] %logger{30} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="STDOUT_JSON" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+            <timeZone>UTC</timeZone>
         </encoder>
     </appender>
 
     <logger name="com.zaxxer.hikari" level="WARN"/>
     <logger name="oracle.jdbc" level="WARN"/>
 
+    <!-- Domyślnie czytelny tekst; ustaw POLLER_LOG_APPENDER=STDOUT_JSON dla logów JSON na produkcji -->
     <root level="INFO">
-        <appender-ref ref="STDOUT"/>
+        <appender-ref ref="${POLLER_LOG_APPENDER:-STDOUT_TEXT}"/>
     </root>
 </configuration>

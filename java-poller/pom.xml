@@ -59,6 +59,11 @@
             <artifactId>logback-classic</artifactId>
             <version>1.5.16</version>
         </dependency>
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+            <version>8.0</version>
+        </dependency>
 
         <!-- Testy jednostkowe i integracyjne -->
         <dependency>

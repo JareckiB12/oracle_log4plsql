@@ -20,6 +20,7 @@ import java.io.OutputStream;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Types;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -48,14 +49,15 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
 
     private static final String POLL_SQL = "SELECT "
             + "t.id, "
-            + "TO_CHAR(t.ldate, 'YYYY-MM-DD HH24:MI:SS') AS ldate_iso, "
+            + "TO_CHAR(SYS_EXTRACT_UTC(FROM_TZ(CAST(t.ldate AS TIMESTAMP), COALESCE(?, TO_CHAR(SYSTIMESTAMP, 'TZH:TZM')))), 'YYYY-MM-DD HH24:MI:SS') AS ldate_iso, "
             + "t.lhsecs, "
             + "t.llevel, "
             + "lv.lcode AS llevel_code, "
             + "t.lsection, "
             + "t.ltexte, "
             + "t.luser, "
-            + "CASE WHEN t.ldate < SYSDATE - NUMTODSINTERVAL(?, 'SECOND') THEN 1 ELSE 0 END AS is_mature "
+            + "CASE WHEN t.ldate < SYSDATE - NUMTODSINTERVAL(?, 'SECOND') THEN 1 ELSE 0 END AS is_mature, "
+            + "GREATEST(0, ROUND((SYSDATE - t.ldate) * 86400)) AS row_age_sec "
             + "FROM LOG4PLSQL.TLOG t "
             + "LEFT JOIN LOG4PLSQL.TLOGLEVEL lv ON lv.llevel = t.llevel "
             + "WHERE t.id > ? "
@@ -77,6 +79,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicBoolean halted = new AtomicBoolean(false);
     private final AtomicInteger upState = new AtomicInteger(0);
+    private final AtomicLong lagSeconds = new AtomicLong(0);
     private final AtomicInteger consecutiveErrors = new AtomicInteger(0);
     private final AtomicLong totalFetched = new AtomicLong(0);
     private final AtomicReference<String> stateLabel = new AtomicReference<>("STARTING");
@@ -86,6 +89,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
     private final Counter fetchedCounter;
     private final Timer pollTimer;
     private final Gauge upGauge;
+    private final Gauge lagGauge;
     private volatile HikariDataSource dataSource;
 
     public DbPollerWorker(
@@ -116,6 +120,11 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
                 .tag("env", db.env())
                 .tag("tier", db.tier())
                 .register(metrics);
+        this.lagGauge = Gauge.builder("poller_db_lag_seconds", lagSeconds, AtomicLong::get)
+                .tag("db", db.name())
+                .tag("env", db.env())
+                .tag("tier", db.tier())
+                .register(metrics);
     }
 
     private HikariDataSource ensureDataSource() {
@@ -131,10 +140,13 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         hc.setMinimumIdle(Math.max(0, db.poolMinIdle()));
         hc.setConnectionTimeout(db.connectTimeoutMs());
         hc.setValidationTimeout(Math.min(5000, db.connectTimeoutMs()));
-        hc.setConnectionTestQuery("SELECT 1 FROM DUAL");
+        hc.setReadOnly(true);
+        hc.setKeepaliveTime(60_000L);
         hc.setInitializationFailTimeout(-1);
         hc.addDataSourceProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(db.connectTimeoutMs()));
         hc.addDataSourceProperty("oracle.jdbc.ReadTimeout", String.valueOf(db.readTimeoutMs()));
+        hc.addDataSourceProperty("v$session.program", "java-poller");
+        hc.addDataSourceProperty("v$session.module", "log4plsql-poller");
         dataSource = new HikariDataSource(hc);
         return dataSource;
     }
@@ -252,18 +264,28 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
                  PreparedStatement ps = conn.prepareStatement(POLL_SQL)) {
                 ps.setFetchSize(db.fetchSize());
                 ps.setQueryTimeout(db.queryTimeoutSec());
-                ps.setInt(1, db.commitLagSeconds());
-                ps.setLong(2, lastFetchedId);
-                ps.setInt(3, db.maxRowsPerPoll());
+                if ("AUTO".equalsIgnoreCase(db.dbTimezone())) {
+                    ps.setNull(1, Types.VARCHAR);
+                } else {
+                    ps.setString(1, db.dbTimezone());
+                }
+                ps.setInt(2, db.commitLagSeconds());
+                ps.setLong(3, lastFetchedId);
+                ps.setInt(4, db.maxRowsPerPoll());
 
+                long latestRowAgeSec = 0L;
                 try (ResultSet rs = ps.executeQuery()) {
                     BatchBuilder batch = new BatchBuilder();
                     while (rs.next()) {
                         // Pkt 5: zatrzymaj kursor na pierwszym wierszu młodszym niż commitLagSeconds
                         // (nie przesuwaj fetchedId ponad wiersz niespełniający warunku lag!)
                         int isMature = rs.getInt(9);
+                        long rowAgeSec = Math.max(0L, rs.getLong(10));
                         if (isMature == 0) {
                             stoppedOnYoungRow = true;
+                            if (totalRowsInCycle == 0) {
+                                latestRowAgeSec = rowAgeSec;
+                            }
                             break;
                         }
 
@@ -277,6 +299,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
                         String luser = rs.getString(8);
 
                         batch.addRow(id, ldateIso, lhsecs, llevel, llevelCode, lsection, ltexte, luser);
+                        latestRowAgeSec = rowAgeSec;
                         totalRowsInCycle++;
 
                         if (batch.count >= vectorCfg.maxBatchEvents
@@ -289,6 +312,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
                         flushBatch(batch, epoch);
                     }
                 }
+                lagSeconds.set(latestRowAgeSec);
 
                 // Sprawdź ewentualny TRUNCATE / reset sekwencji tylko gdy brak jakichkolwiek wierszy > lastFetchedId
                 if (totalRowsInCycle == 0 && !stoppedOnYoungRow && lastFetchedId > 0) {
@@ -376,7 +400,8 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
             root = root.getCause();
         }
         String m = root.getMessage();
-        return m != null ? m.replace('\n', ' ').trim() : root.getClass().getSimpleName();
+        String cleaned = m != null ? m.replace('\n', ' ').replace('\r', ' ').trim() : root.getClass().getSimpleName();
+        return cleaned.length() > 200 ? cleaned.substring(0, 200) + "...(truncated)" : cleaned;
     }
 
     public void stop() {
@@ -390,6 +415,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         m.put("tier", db.tier());
         m.put("state", stateLabel.get());
         m.put("up", upState.get() == 1);
+        m.put("lag_seconds", lagSeconds.get());
         m.put("epoch", bufferStore.getEpoch(db.name()));
         m.put("fetched_id", bufferStore.getFetchedId(db.name()));
         m.put("acked_id", bufferStore.getAckedId(db.name()));
@@ -406,6 +432,7 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         closeDataSource();
         // Pkt 8: usuń gauge z Micrometer, aby po reloadzie/usunięciu bazy nie zostawały martwe serie
         metrics.remove(upGauge);
+        metrics.remove(lagGauge);
     }
 
     private static final class CountingOutputStream extends FilterOutputStream {

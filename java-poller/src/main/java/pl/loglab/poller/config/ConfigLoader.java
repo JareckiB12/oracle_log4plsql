@@ -20,6 +20,7 @@ public class ConfigLoader {
     private static final Pattern ENV_PATTERN = Pattern.compile("\\$\\{([A-Za-z0-9_]+)(?::-(.*?))?\\}");
     private static final Pattern SAFE_DB_NAME = Pattern.compile("^[A-Z0-9_]+$");
     private static final Pattern SAFE_HOST = Pattern.compile("^[A-Za-z0-9._-]+$");
+    private static final Pattern SAFE_TIMEZONE = Pattern.compile("^[A-Za-z0-9_/+:-]+$");
     private static final Set<String> VALID_RESET_POLICIES = Set.of("warn_and_halt", "warn_and_reset");
 
     private static final ObjectMapper YAML_MAPPER = new ObjectMapper(new YAMLFactory())
@@ -99,6 +100,13 @@ public class ConfigLoader {
                         + " (allowed: " + VALID_RESET_POLICIES + ")");
             }
 
+            String dbTimezone = (db.dbTimezone != null && !db.dbTimezone.isBlank())
+                    ? db.dbTimezone.trim()
+                    : (def.dbTimezone != null && !def.dbTimezone.isBlank() ? def.dbTimezone.trim() : "AUTO");
+            if (!SAFE_TIMEZONE.matcher(dbTimezone).matches()) {
+                throw new IllegalArgumentException("Invalid dbTimezone '" + dbTimezone + "' for " + normName);
+            }
+
             String rawUser = db.username != null ? db.username : def.username;
             String rawPass = db.password != null ? db.password : def.password;
             String user = resolveSecret(rawUser, env);
@@ -130,7 +138,8 @@ public class ConfigLoader {
                     def.transientInitialBackoffSec,
                     def.transientMaxBackoffSec,
                     def.authBackoffSec,
-                    def.schemaBackoffSec
+                    def.schemaBackoffSec,
+                    dbTimezone
             ));
         }
         return resolved;

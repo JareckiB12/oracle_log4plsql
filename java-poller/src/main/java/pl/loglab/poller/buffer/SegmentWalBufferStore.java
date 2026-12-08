@@ -11,12 +11,13 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,6 +66,7 @@ public class SegmentWalBufferStore implements BufferStore {
     private final Path dataDir;
     private final Path walDir;
     private final Path dlqDir;
+    private final Path quarantineDir;
     private final Path ackLogPath;
     private final long segmentMaxBytes;
     private final long diskMaxBytes;
@@ -84,10 +86,12 @@ public class SegmentWalBufferStore implements BufferStore {
     private final AtomicLong queuedEvents = new AtomicLong(0);
     private final AtomicInteger ramCachedPayloads = new AtomicInteger(0);
     private final AtomicLong dlqBatches = new AtomicLong(0);
+    private final AtomicLong dlqBytes = new AtomicLong(0);
     private final AtomicBoolean backpressured = new AtomicBoolean(false);
 
     private final ConcurrentHashMap<Long, AtomicInteger> segmentPendingCounts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Long> segmentFileSizes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Long> pendingBatchCreatedAt = new ConcurrentHashMap<>();
     private final Set<Long> ackedBatchIds = ConcurrentHashMap.newKeySet();
 
     private FileChannel activeWalChannel;
@@ -97,6 +101,7 @@ public class SegmentWalBufferStore implements BufferStore {
         this.dataDir = Path.of(cfg.dataDir);
         this.walDir = dataDir.resolve("wal");
         this.dlqDir = dataDir.resolve("dlq");
+        this.quarantineDir = dataDir.resolve("quarantine");
         this.ackLogPath = walDir.resolve("acked.log");
         this.segmentMaxBytes = Math.max(64 * 1024, cfg.segmentMaxBytes);
         this.diskMaxBytes = Math.max(1L, cfg.diskMaxMb) * 1024L * 1024L;
@@ -115,9 +120,33 @@ public class SegmentWalBufferStore implements BufferStore {
     }
 
     private void countExistingDlq() throws IOException {
+        long count = 0;
+        long bytes = 0;
         try (Stream<Path> s = Files.list(dlqDir)) {
-            long count = s.filter(p -> p.getFileName().toString().endsWith(".json.gz")).count();
-            dlqBatches.set(count);
+            for (Path p : s.toList()) {
+                if (Files.isRegularFile(p)) {
+                    bytes += Files.size(p);
+                    if (p.getFileName().toString().endsWith(".json.gz")) {
+                        count++;
+                    }
+                }
+            }
+        }
+        dlqBatches.set(count);
+        dlqBytes.set(bytes);
+    }
+
+    private void quarantineCorruptSegment(Path segPath, long validOffset, long fileSize, long lastValidBatchId, String reason) {
+        try {
+            Files.createDirectories(quarantineDir);
+            String qName = segPath.getFileName().toString().replace(".wal", "")
+                    + "-corrupt-" + System.currentTimeMillis() + ".wal";
+            Path target = quarantineDir.resolve(qName);
+            Files.copy(segPath, target, StandardCopyOption.REPLACE_EXISTING);
+            log.warn("WAL kwarantanna: skopiowano uszkodzony segment {} do {} (powód: {}, validOffset={}, fileSize={}, lastValidBatchId={})",
+                    segPath.getFileName(), target, reason, validOffset, fileSize, lastValidBatchId);
+        } catch (IOException ex) {
+            log.error("Nie udało się skopiować uszkodzonego segmentu {} do kwarantanny: {}", segPath.getFileName(), ex.getMessage());
         }
     }
 
@@ -138,6 +167,8 @@ public class SegmentWalBufferStore implements BufferStore {
 
             List<QueuedBatch> unackedInSeg = new ArrayList<>();
             long validOffset = 0;
+            long lastValidBatchInSeg = 0;
+            boolean quarantined = false;
             try (FileChannel ch = FileChannel.open(segPath, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
                 long fileSize = ch.size();
                 ByteBuffer hdr = ByteBuffer.allocate(HEADER_BYTES);
@@ -156,7 +187,8 @@ public class SegmentWalBufferStore implements BufferStore {
 
                     if (magic != MAGIC || metaLen <= 0 || payloadLen <= 0
                             || validOffset + HEADER_BYTES + (long) metaLen + payloadLen > fileSize) {
-                        log.warn("Truncating incomplete/corrupted WAL tail in {} at offset {}", segPath.getFileName(), validOffset);
+                        quarantineCorruptSegment(segPath, validOffset, fileSize, lastValidBatchInSeg, "invalid header or truncated frame");
+                        quarantined = true;
                         ch.truncate(validOffset);
                         break;
                     }
@@ -169,12 +201,14 @@ public class SegmentWalBufferStore implements BufferStore {
 
                     int actualCrc = computeCrc(metaBytes, payloadGz);
                     if (actualCrc != expectedCrc) {
-                        log.warn("CRC mismatch in {} at offset {} — truncating corrupted tail", segPath.getFileName(), validOffset);
+                        quarantineCorruptSegment(segPath, validOffset, fileSize, lastValidBatchInSeg, "CRC mismatch");
+                        quarantined = true;
                         ch.truncate(validOffset);
                         break;
                     }
 
                     maxBatchId = Math.max(maxBatchId, batchId);
+                    lastValidBatchInSeg = batchId;
                     validOffset += HEADER_BYTES + (long) metaLen + payloadLen;
 
                     if (!acked.contains(batchId)) {
@@ -192,6 +226,9 @@ public class SegmentWalBufferStore implements BufferStore {
                     }
                 }
                 if (validOffset < ch.size()) {
+                    if (!quarantined) {
+                        quarantineCorruptSegment(segPath, validOffset, ch.size(), lastValidBatchInSeg, "trailing partial header");
+                    }
                     ch.truncate(validOffset);
                 }
             }
@@ -205,6 +242,7 @@ public class SegmentWalBufferStore implements BufferStore {
                 segmentFileSizes.put(segId, segSize);
                 totalDiskBytes.addAndGet(segSize);
                 for (QueuedBatch b : unackedInSeg) {
+                    pendingBatchCreatedAt.put(b.batchId(), b.createdAtEpochMs());
                     queue.offer(b);
                     queuedBatches.incrementAndGet();
                     queuedEvents.addAndGet(b.eventCount());
@@ -317,6 +355,7 @@ public class SegmentWalBufferStore implements BufferStore {
                     batchId, segId, epoch, payloadOffset, payloadGz.length,
                     dbName, env, tier, minId, maxId, eventCount, nowMs, cachedPayload
             );
+            pendingBatchCreatedAt.put(batchId, nowMs);
             queue.offer(batch);
             queuedBatches.incrementAndGet();
             queuedEvents.addAndGet(eventCount);
@@ -418,17 +457,21 @@ public class SegmentWalBufferStore implements BufferStore {
 
             writeFileCreateNewAndSync(dlqDir.resolve(unique + ".json.gz"), payload);
 
-            Map<String, Object> meta = new HashMap<>();
+            Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("batch_id", batch.batchId());
             meta.put("db_name", batch.dbName());
+            meta.put("env", batch.env());
+            meta.put("tier", batch.tier());
             meta.put("epoch", batch.epoch());
             meta.put("min_id", batch.minId());
             meta.put("max_id", batch.maxId());
             meta.put("event_count", batch.eventCount());
             meta.put("reason", reason);
             meta.put("moved_at", Instant.now().toString());
-            writeFileCreateNewAndSync(dlqDir.resolve(unique + ".meta.json"), MAPPER.writeValueAsBytes(meta));
+            byte[] metaBytes = MAPPER.writeValueAsBytes(meta);
+            writeFileCreateNewAndSync(dlqDir.resolve(unique + ".meta.json"), metaBytes);
             dlqBatches.incrementAndGet();
+            dlqBytes.addAndGet(payload.length + metaBytes.length);
 
             appendAckLocked(batch.batchId());
             ackedBatchIds.add(batch.batchId());
@@ -460,6 +503,7 @@ public class SegmentWalBufferStore implements BufferStore {
     }
 
     private void finishBatchLocked(QueuedBatch batch) throws IOException {
+        pendingBatchCreatedAt.remove(batch.batchId());
         queuedBatches.decrementAndGet();
         queuedEvents.addAndGet(-batch.eventCount());
         if (batch.payloadGz() != null) {
@@ -515,14 +559,14 @@ public class SegmentWalBufferStore implements BufferStore {
     }
 
     private void recomputeBackpressure() {
-        long bytes = totalDiskBytes.get();
+        long bytes = totalDiskBytes.get() + dlqBytes.get();
         if (!backpressured.get() && bytes >= highWatermarkBytes) {
             backpressured.set(true);
-            log.warn("BACKPRESSURE AKTYWNY: bufor WAL osiągnął {} MB / {} MB — wstrzymuję polling Oracle",
+            log.warn("BACKPRESSURE AKTYWNY: bufor WAL+DLQ osiągnął {} MB / {} MB — wstrzymuję polling Oracle",
                     bytes / (1024 * 1024), diskMaxBytes / (1024 * 1024));
         } else if (backpressured.get() && bytes <= lowWatermarkBytes) {
             backpressured.set(false);
-            log.info("BACKPRESSURE WYŁĄCZONY: bufor WAL spadł do {} MB — wznawiam polling Oracle",
+            log.info("BACKPRESSURE WYŁĄCZONY: bufor WAL+DLQ spadł do {} MB — wznawiam polling Oracle",
                     bytes / (1024 * 1024));
         }
     }
@@ -616,6 +660,15 @@ public class SegmentWalBufferStore implements BufferStore {
     }
 
     @Override
+    public long getDiskFreeBytes() {
+        try {
+            return Files.getFileStore(walDir).getUsableSpace();
+        } catch (IOException e) {
+            return -1L;
+        }
+    }
+
+    @Override
     public int getQueuedBatchCount() {
         return queuedBatches.get();
     }
@@ -631,8 +684,115 @@ public class SegmentWalBufferStore implements BufferStore {
     }
 
     @Override
+    public double getOldestBatchAgeSeconds() {
+        long oldest = Long.MAX_VALUE;
+        for (Long createdAt : pendingBatchCreatedAt.values()) {
+            if (createdAt != null && createdAt < oldest) {
+                oldest = createdAt;
+            }
+        }
+        if (oldest == Long.MAX_VALUE) {
+            return 0.0;
+        }
+        return Math.max(0.0, (System.currentTimeMillis() - oldest) / 1000.0);
+    }
+
+    @Override
     public long getDlqBatchCount() {
         return dlqBatches.get();
+    }
+
+    @Override
+    public long getDlqBytes() {
+        return dlqBytes.get();
+    }
+
+    @Override
+    public List<Map<String, Object>> listDlq() throws IOException {
+        List<Map<String, Object>> items = new ArrayList<>();
+        try (Stream<Path> s = Files.list(dlqDir)) {
+            List<Path> metas = s.filter(p -> p.getFileName().toString().endsWith(".meta.json"))
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+            for (Path metaPath : metas) {
+                String baseName = metaPath.getFileName().toString().replace(".meta.json", "");
+                Path gzPath = dlqDir.resolve(baseName + ".json.gz");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> meta = MAPPER.readValue(metaPath.toFile(), LinkedHashMap.class);
+                meta.put("file", baseName);
+                meta.put("payload_bytes", Files.exists(gzPath) ? Files.size(gzPath) : 0L);
+                items.add(meta);
+            }
+        }
+        return items;
+    }
+
+    @Override
+    public Map<String, Object> replayDlq(String dbFilter) throws IOException {
+        String normalizedFilter = (dbFilter != null && !dbFilter.isBlank()) ? dbFilter.trim().toUpperCase() : null;
+        int replayedBatches = 0;
+        long replayedEvents = 0;
+        int skipped = 0;
+        List<String> errors = new ArrayList<>();
+
+        List<Path> metas;
+        try (Stream<Path> s = Files.list(dlqDir)) {
+            metas = s.filter(p -> p.getFileName().toString().endsWith(".meta.json"))
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+        }
+
+        for (Path metaPath : metas) {
+            String baseName = metaPath.getFileName().toString().replace(".meta.json", "");
+            Path gzPath = dlqDir.resolve(baseName + ".json.gz");
+            try {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> meta = MAPPER.readValue(metaPath.toFile(), Map.class);
+                String dbName = String.valueOf(meta.getOrDefault("db_name", "UNKNOWN")).toUpperCase();
+                if (normalizedFilter != null && !normalizedFilter.equals(dbName)) {
+                    skipped++;
+                    continue;
+                }
+                if (!Files.exists(gzPath)) {
+                    errors.add(baseName + ": missing .json.gz payload");
+                    continue;
+                }
+
+                String env = String.valueOf(meta.getOrDefault("env", "prod"));
+                String tier = String.valueOf(meta.getOrDefault("tier", "tier2"));
+                long minId = ((Number) meta.getOrDefault("min_id", 0)).longValue();
+                long maxId = ((Number) meta.getOrDefault("max_id", 0)).longValue();
+                int eventCount = ((Number) meta.getOrDefault("event_count", 1)).intValue();
+                long currentEpoch = checkpointStore.getEpoch(dbName);
+
+                byte[] payloadGz = Files.readAllBytes(gzPath);
+                long freedBytes = payloadGz.length + Files.size(metaPath);
+
+                enqueue(dbName, env, tier, currentEpoch, minId, maxId, eventCount, payloadGz);
+
+                Files.deleteIfExists(gzPath);
+                Files.deleteIfExists(metaPath);
+                dlqBatches.updateAndGet(v -> Math.max(0, v - 1));
+                dlqBytes.updateAndGet(v -> Math.max(0, v - freedBytes));
+
+                replayedBatches++;
+                replayedEvents += eventCount;
+                log.info("DLQ replay: przywrócono paczkę {} (db={}, {} zdarzeń) do kolejki WAL", baseName, dbName, eventCount);
+            } catch (Exception ex) {
+                errors.add(baseName + ": " + ex.getMessage());
+                log.error("DLQ replay nieudany dla {}: {}", baseName, ex.getMessage());
+            }
+        }
+
+        recomputeBackpressure();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", errors.isEmpty() ? "ok" : "partial");
+        result.put("db_filter", normalizedFilter);
+        result.put("replayed_batches", replayedBatches);
+        result.put("replayed_events", replayedEvents);
+        result.put("skipped", skipped);
+        result.put("errors", errors);
+        return result;
     }
 
     @Override
