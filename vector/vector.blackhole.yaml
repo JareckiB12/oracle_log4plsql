@@ -1,0 +1,33 @@
+# =============================================================================
+# Vector — Konfiguracja tymczasowa BLACKHOLE do pomiaru czystego sufitu EPS pollerów
+# (bez VRL, bez zapisu NDJSON i bez indeksowania w OpenSearch)
+# =============================================================================
+
+api:
+  enabled: true
+  address: "0.0.0.0:8686"
+
+sources:
+  internal_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 2
+
+  logstash_http:
+    type: http_server
+    address: "0.0.0.0:8080"
+    path: "/oracle/log4plsql"
+    decoding:
+      codec: json
+
+sinks:
+  blackhole_bench:
+    type: blackhole
+    inputs:
+      - logstash_http
+    print_interval_secs: 0
+
+  prometheus_exporter:
+    type: prometheus_exporter
+    inputs:
+      - internal_metrics
+    address: "0.0.0.0:9598"

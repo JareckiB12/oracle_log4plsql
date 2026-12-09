@@ -227,17 +227,17 @@
 <body>
   <div class="container">
     <header>
-      <span class="badge">Benchmark 5 min • 1,25 mln zdarzeń • Zero strat</span>
+      <span class="badge">3 Scenariusze Benchmarkowe • Do 25 000 EPS • Zero strat</span>
       <h1>Raport wydajności: Java 21 Poller vs Logstash</h1>
       <p class="subtitle">
-        Symetryczny test maksymalnego obciążenia dla 8 baz Oracle PDB (<code>log4plsql</code>) →
-        Kolektory (4 PDB Logstash vs 4 PDB Java 21 Poller) → HAProxy 3.1 → 3× Vector 0.63 → OpenSearch 3.10 Data Streams
+        Kompleksowe porównanie 3 poziomów obciążenia na 8 bazach Oracle PDB (<code>log4plsql</code>):
+        (1) ciągłe obciążenie 5 min, (2) pełny drenaż E2E 2 mln rekordów do OpenSearch oraz (3) czysty sufit pollerów z Vector <code>blackhole</code> (1,6 mln zdarzeń)
       </p>
       <div class="meta">
-        <span>Data testu: <strong>2026-12-08</strong></span>
-        <span>Czas trwania: <strong>300 s + 25 s drain</strong></span>
-        <span>Łączny wolumen: <strong>1 250 127 dokumentów</strong></span>
-        <span>Średni EPS: <strong>4 167,1 EPS</strong></span>
+        <span>Data testów: <strong>2026-12-08 / 2026-12-09</strong></span>
+        <span>Test 1 (5 min live): <strong>1,25 mln dok. (4 167 EPS)</strong></span>
+        <span>Test 2 (Pre-Fill E2E): <strong>2,00 mln dok. (11,2k EPS / stronę)</strong></span>
+        <span>Test 3 (Vector Blackhole): <strong>1,60 mln zdarzeń (25 000 EPS Java!)</strong></span>
       </div>
     </header>
 
@@ -490,9 +490,153 @@
       </div>
     </section>
 
+    <section>
+      <h2>6. Test #2: Pre-Fill + Full-Throttle E2E Drain (2 000 000 dok. → OpenSearch)</h2>
+      <p>
+        Aby usunąć wąskie gardło zapisu <code>INSERT</code> do Oracle z Testu #1, wszystkie 8 baz PDB zapełniono wstępnie po <strong>250 000 dojrzałych wierszy</strong>
+        (<strong>1 000 000 dla Java 21 Pollera</strong> vs <strong>1 000 000 dla Logstasha</strong>), po czym uruchomiono oba kolektory równocześnie
+        przez <code>HAProxy → 3× Vector (VRL) → OpenSearch Data Streams</code> (skrypt <code>./scripts/run_benchmark_prefill.sh 250000</code>).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metryka (pełny drenaż 1 000 000 dok. na kolektor)</th>
+              <th class="num">Java 21 Poller (1 kontener, 4 PDB)</th>
+              <th class="num">Logstash Tier 1 + Tier 2 (2 kontenery, 4 PDB)</th>
+              <th class="num">Relacja</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Dostarczone do OpenSearch Data Streams</td>
+              <td class="num"><strong>1 000 002</strong></td>
+              <td class="num"><strong>1 000 011</strong></td>
+              <td class="num"><span class="pill pill-blue">100% oba (zero strat)</span></td>
+            </tr>
+            <tr>
+              <td>Czas startu do 1. dostarczonego rekordu</td>
+              <td class="num"><strong class="green">~1,5 s</strong></td>
+              <td class="num"><strong class="orange">~40 s</strong> (boot JVM + JRuby)</td>
+              <td class="num"><span class="pill pill-green">~25× szybszy start</span></td>
+            </tr>
+            <tr>
+              <td>Czas drenażu E2E od startu (wall-clock)</td>
+              <td class="num"><strong>90 s</strong> (11 111 śr. EPS)</td>
+              <td class="num">122 s (8 197 śr. EPS)</td>
+              <td class="num"><span class="pill pill-green">Java kończy 32 s wcześniej</span></td>
+            </tr>
+            <tr>
+              <td>Aktywne okno drenażu (po boocie)</td>
+              <td class="num">~89 s → <strong>11 236 śr. EPS</strong> (peak 21 269)</td>
+              <td class="num">~87 s → <strong>11 494 śr. EPS</strong> (peak 27 595*)</td>
+              <td class="num">limit po stronie OpenSearch (370% CPU)</td>
+            </tr>
+            <tr>
+              <td>Odczyt Oracle → Segment WAL (Java)</td>
+              <td class="num"><strong>68 s → 14 706 śr. EPS</strong> (peak 25 600)</td>
+              <td class="num">—</td>
+              <td class="num">max WAL: 5,8 MB, <code>queued=290</code></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średni / Max RAM (aktywne okno)</td>
+              <td class="num"><strong class="green">243,9 MiB</strong> (max 276,2 MiB)</td>
+              <td class="num"><strong class="orange">1 391,5 MiB</strong> (max 1 634,5 MiB)</td>
+              <td class="num"><span class="pill pill-green">5,7× mniej RAM</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średnie / Max CPU (aktywne okno)</td>
+              <td class="num"><strong class="green">41,2%</strong> (max 150,6%)</td>
+              <td class="num"><strong class="orange">217,4%</strong> (max 437,8% łącznie)</td>
+              <td class="num"><span class="pill pill-green">5,3× mniej CPU</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Efektywność RAM / CPU</td>
+              <td class="num"><strong class="green">4 607 EPS / 100 MiB</strong> • ~27 270 EPS/rdzeń</td>
+              <td class="num">826 EPS / 100 MiB • ~5 287 EPS/rdzeń</td>
+              <td class="num"><span class="pill pill-green">5,6× RAM / 5,2× CPU</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="font-size: 13px; color: var(--muted); margin-top: 10px;">
+        *Rozkład HAProxy (1,9% CPU, 12,2 MiB RAM) na 3 węzły Vectora: <code>vector-1</code> 667 000 (33,35%), <code>vector-2</code> 666 507 (33,33%), <code>vector-3</code> 666 506 (33,33%).
+        Głównym ograniczeniem E2E był <code>loglab-opensearch</code> (śr. 261,2% CPU, max 370,0%).
+      </p>
+    </section>
+
+    <section>
+      <h2>7. Test #3: Vector BLACKHOLE — czysty sufit pollerów (1 600 000 zdarzeń)</h2>
+      <p>
+        Aby zmierzyć maksymalną przepustowość samych kolektorów bez ograniczeń OpenSearch i zapisu dyskowego NDJSON, 3 węzły Vectora zostały tymczasowo przełączone
+        na sink <code>blackhole</code> (<code>./scripts/run_benchmark_blackhole.sh 200000</code>, po 200 000 wierszy/PDB = <strong>800 000 na stronę</strong>).
+        Vector zużył jedynie ~9% CPU/węzeł, a HAProxy 2,1% CPU (max 6,1%) przy łącznym piku ~88 000 EPS.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metryka (Vector BLACKHOLE, 800 000 zdarzeń na kolektor)</th>
+              <th class="num">Java 21 Poller (1 kontener, WAL <code>fsync</code>)</th>
+              <th class="num">Logstash Tier 1 + Tier 2 (2 kontenery)</th>
+              <th class="num">Przewaga Java 21 Pollera</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Zdarzenia potwierdzone <code>HTTP 200 OK</code></td>
+              <td class="num"><strong>800 008</strong></td>
+              <td class="num"><strong>800 000</strong></td>
+              <td class="num"><span class="pill pill-blue">100% (33,31 / 33,34 / 33,34% Vector)</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Czas drenażu od startu (wall-clock)</td>
+              <td class="num"><strong class="green">36 s</strong> (22 222 śr. EPS)</td>
+              <td class="num"><strong class="orange">57 s</strong> (14 035 śr. EPS, boot 21 s)</td>
+              <td class="num"><span class="pill pill-green">1,58× szybciej</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Aktywne okno drenażu (po boocie)</td>
+              <td class="num"><strong class="green">~32 s → 25 000 śr. EPS</strong> (peak 35 000)</td>
+              <td class="num">~38 s → <strong>21 053 śr. EPS</strong> (peak 59 250*)</td>
+              <td class="num"><span class="pill pill-green">1,19× szybciej (ciągły catch-up)</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średni / Max RAM (aktywne okno)</td>
+              <td class="num"><strong class="green">204,8 MiB</strong> (max 229,4 MiB)</td>
+              <td class="num"><strong class="orange">1 669,3 MiB</strong> (max 1 686,5 MiB)</td>
+              <td class="num"><span class="pill pill-green">8,2× mniej RAM</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średnie / Max CPU (aktywne okno)</td>
+              <td class="num"><strong class="green">72,0%</strong> (max 165,4%)</td>
+              <td class="num"><strong class="orange">250,2%</strong> (max 822,4% łącznie)</td>
+              <td class="num"><span class="pill pill-green">3,5× mniej CPU</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Efektywność RAM (<code>EPS / 100 MiB</code>)</td>
+              <td class="num"><strong class="green">12 206 EPS / 100 MiB</strong></td>
+              <td class="num">1 261 EPS / 100 MiB</td>
+              <td class="num"><span class="pill pill-green">9,7× wyższa</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Efektywność CPU (<code>EPS / 1 pełny rdzeń</code>)</td>
+              <td class="num"><strong class="green">34 714 EPS / rdzeń</strong></td>
+              <td class="num">8 415 EPS / rdzeń</td>
+              <td class="num"><span class="pill pill-green">4,1× wyższa</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="font-size: 13px; color: var(--muted); margin-top: 10px;">
+        *Logstash osiąga chwilowe piki do 59 250 EPS przy zsynchronizowanym odpaleniu 4 wejść JDBC, po czym spada do 0 EPS czekając na kolejny 10-sekundowy tick harmonogramu Tier 2.
+        Java 21 Poller automatycznie przechodzi w tryb catch-up (<code>waitMs = 250 ms</code>), utrzymując ciągłe 25–35k EPS przy zaledwie 4,8 MB bufora WAL na dysku (<code>max queued = 5</code>).
+      </p>
+    </section>
+
     <footer>
       <span>Repozytorium: <code>oracle_log4plsql</code> • Środowisko: Oracle 23ai Free (8 PDB), Java 21 Poller, Logstash 9.5.7, HAProxy 3.1, Vector 0.63.0, OpenSearch 3.10.1</span>
-      <span>Reprodukcja: <code>./scripts/run_benchmark_5m.sh 300</code></span>
+      <span>Reprodukcja: <code>./scripts/run_benchmark_5m.sh 300</code> • <code>./scripts/run_benchmark_prefill.sh 250000</code> • <code>./scripts/run_benchmark_blackhole.sh 200000</code></span>
     </footer>
   </div>
 </body>

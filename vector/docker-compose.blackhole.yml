@@ -1,0 +1,13 @@
+services:
+  vector-1:
+    command: ["--config", "/etc/vector/vector.blackhole.yaml"]
+    volumes:
+      - ./vector/vector.blackhole.yaml:/etc/vector/vector.blackhole.yaml:ro
+  vector-2:
+    command: ["--config", "/etc/vector/vector.blackhole.yaml"]
+    volumes:
+      - ./vector/vector.blackhole.yaml:/etc/vector/vector.blackhole.yaml:ro
+  vector-3:
+    command: ["--config", "/etc/vector/vector.blackhole.yaml"]
+    volumes:
+      - ./vector/vector.blackhole.yaml:/etc/vector/vector.blackhole.yaml:ro

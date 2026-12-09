@@ -272,13 +272,13 @@ Wszystkie komponenty są automatycznie podpięte do **Prometheusa** (`http://loc
 
 ---
 
-## Wyniki benchmarku 5-minutowego (Java 21 Poller vs Logstash)
+## Wyniki benchmarków wydajnościowych (Java 21 Poller vs Logstash)
 
-Przeprowadzono 5-minutowy test maksymalnego obciążenia (`./scripts/run_benchmark_5m.sh 300`) na 8 bazach Oracle PDB (**4 PDB → Java 21 Poller**, **4 PDB → Logstash Tier 1 + Tier 2**), oba kolektory z `ojdbc11`, kursorem bez `OFFSET`, `FETCH FIRST 50000`, buforem 2 s na `COMMIT` i kompresją `gzip`. Pełny raport HTML z wykresem znajduje się w [`reports/benchmark-logstash-vs-java-poller.html`](reports/benchmark-logstash-vs-java-poller.html).
+Przeprowadzono **3 scenariusze benchmarkowe** na 8 bazach Oracle PDB (**4 PDB → Java 21 Poller**, **4 PDB → Logstash Tier 1 + Tier 2**), oba kolektory z oficjalnym `ojdbc11`, kursorem bez `OFFSET`, `FETCH FIRST 50000`, buforem 2 s na `COMMIT` i kompresją HTTP `gzip` (Java Poller dodatkowo z trwałym zapisem `fsync` w Segment WAL). Pełny raport HTML znajduje się w [`reports/benchmark-logstash-vs-java-poller.html`](reports/benchmark-logstash-vs-java-poller.html).
 
 ![Grafana Benchmark: Logstash vs Java 21 Poller](reports/assets/benchmark-grafana-5m.jpg)
 
-### Zestawienie główne (300 s + 25 s opróżniania buforów)
+### Test 1: Ciągłe obciążenie 5 min (`./scripts/run_benchmark_5m.sh 300` — 1,25 mln dok., limit zapisu Oracle)
 
 | Metryka | **Java 21 Poller** *(1 kontener, 4 PDB)* | **Logstash** *(Tier 1 + Tier 2, 4 PDB)* | Przewaga Java 21 Pollera |
 |---|---:|---:|---|
@@ -289,10 +289,37 @@ Przeprowadzono 5-minutowy test maksymalnego obciążenia (`./scripts/run_benchma
 | **Efektywność RAM (EPS / 100 MiB)** | **881,6 EPS** | **106,8 EPS** | **8,3× wyższa** |
 | **Efektywność CPU (EPS / 1 rdzeń)** | **~64 837 EPS/rdzeń** | **~11 133 EPS/rdzeń** | **5,8× wyższa** |
 
-### Zachowanie warstwy HAProxy + 3× Vector + OpenSearch podczas testu
-* **`loglab-haproxy`**: śr. **1,1% CPU** (max 5,5%) i **11,7 MiB RAM** przy >4 100 EPS.
-* **Podział na 3 węzły Vectora**: `vector-1` **417 840 dok. (33,42%)**, `vector-2` **413 295 dok. (33,06%)**, `vector-3` **418 992 dok. (33,52%)** — każdy węzeł zużył ~18–20% CPU i ~135–155 MiB RAM.
-* **`loglab-oracle`** (8 PDB): śr. 58,9% CPU, 2,5 GiB RAM; **`loglab-opensearch`**: śr. 74,8% CPU, 1,05 GiB RAM.
+### Test 2: Pre-Fill + Full-Throttle E2E Drain (`./scripts/run_benchmark_prefill.sh 250000` — 2,0 mln dok., limit OpenSearch)
+
+Tabele wszystkich 8 PDB zostały najpierw wypełnione po **250 000 dojrzałych wierszy** (**1 000 000 dla Javy** vs **1 000 000 dla Logstasha**), po czym oba kolektory wystartowały równocześnie z pełną prędkością przez HAProxy → 3× Vector (VRL) → OpenSearch Data Streams:
+
+| Metryka | **Java 21 Poller** *(1 kontener, 4 PDB)* | **Logstash** *(Tier 1 + Tier 2, 4 PDB)* | Relacja |
+|---|---:|---:|---|
+| **Dostarczone do OpenSearch** | **1 000 002** (100%) | **1 000 011** (100%) | łącznie **2 000 013 dok.** (zero strat) |
+| **Czas startu do 1. wpisu** | **~1,5 s** | **~40 s** *(boot JVM + JRuby)* | Java startuje ~25× szybciej |
+| **Drenaż E2E (wall-clock / aktywne okno)** | **90 s (11 111 EPS)** / **~89 s (11 236 EPS)** | **122 s (8 197 EPS)** / **~87 s (11 494 EPS)** | Java kończy **32 s wcześniej** |
+| **Odczyt Oracle → WAL (Java)** | **68 s → 14 706 śr. EPS** *(peak 25 600 EPS)* | — | max WAL: **5,8 MB** (`queued=290`, zero backpressure) |
+| **Średni RAM (aktywne okno)** | **243,9 MiB** *(max 276,2 MiB)* | **1 391,5 MiB** *(max 1 634,5 MiB)* | **5,7× mniej RAM** |
+| **Średnie CPU (aktywne okno)** | **41,2%** *(max 150,6%)* | **217,4%** *(max 437,8% łącznie)* | **5,3× mniej CPU** |
+| **Efektywność RAM / CPU** | **4 607 EPS/100 MiB** • **~27 270 EPS/rdzeń** | **826 EPS/100 MiB** • **~5 287 EPS/rdzeń** | **5,6× RAM / 5,2× CPU** |
+
+*Wąskim gardłem E2E powyżej 20 000 EPS stał się `loglab-opensearch` (śr. **261% CPU**, max **370%**) oraz 3× Vector VRL (po ~95% CPU każdy, rozdział HAProxy: **33,35% / 33,33% / 33,33%**; sam HAProxy zużył zaledwie **1,9% CPU** i **12,2 MiB RAM**).*
+
+### Test 3: Pre-Fill + Vector BLACKHOLE — czysty sufit pollerów (`./scripts/run_benchmark_blackhole.sh 200000` — 1,6 mln zdarzeń)
+
+Węzły `vector-1/2/3` zostały tymczasowo przełączone przez [`vector/docker-compose.blackhole.yml`](vector/docker-compose.blackhole.yml) na sink `blackhole` (bez VRL, dysku NDJSON i OpenSearch), zdejmując jakiekolwiek ograniczenie downstreamu (Vector zużył jedynie ~9% CPU/węzeł, HAProxy 2,1% CPU przy ~88 000 EPS łącznego piku):
+
+| Metryka | **Java 21 Poller** *(1 kontener, 4 PDB, WAL `fsync`)* | **Logstash** *(Tier 1 + Tier 2, 4 PDB)* | Przewaga Java 21 Pollera |
+|---|---:|---:|---|
+| **Zdarzenia potwierdzone HTTP 200 OK** | **800 008** (100%) | **800 000** (100%) | łącznie **1 600 008** (33,31 / 33,34 / 33,34% na Vectorach) |
+| **Czas drenażu od startu (wall-clock)** | **36 s** *(22 222 śr. EPS)* | **57 s** *(14 035 śr. EPS, boot 21 s)* | **1,58× szybciej** (koniec 21 s wcześniej) |
+| **Aktywne okno drenażu (po boocie)** | **~32 s → 25 000 śr. EPS** *(peak 35 000 EPS)* | **~38 s → 21 053 śr. EPS** *(peak 59 250 EPS\*)* | **1,19× szybciej (ciągły drenaż bez przerw crona)** |
+| **Średni RAM (aktywne okno)** | **204,8 MiB** *(max 229,4 MiB)* | **1 669,3 MiB** *(max 1 686,5 MiB)* | **8,2× mniej RAM** |
+| **Średnie CPU (aktywne okno)** | **72,0%** *(max 165,4%)* | **250,2%** *(max 822,4% łącznie)* | **3,5× mniej CPU** (5× niższe piki) |
+| **Efektywność RAM (`EPS / 100 MiB`)** | **12 206 EPS / 100 MiB** | **1 261 EPS / 100 MiB** | **9,7× wyższa** |
+| **Efektywność CPU (`EPS / 1 rdzeń`)** | **34 714 EPS / rdzeń** | **8 415 EPS / rdzeń** | **4,1× wyższa** |
+
+*\*Logstash osiąga chwilowe piki do 59k EPS gdy 4 inputy JDBC odpalają się jednocześnie, po czym spada do 0 EPS czekając na kolejny 10-sekundowy tick harmonogramu Tier 2 — Java Poller automatycznie przechodzi w tryb catch-up (`waitMs = 250 ms`) utrzymując stabilne 25–35k EPS przy zaledwie 0,72 rdzenia CPU i 4,8 MB bufora WAL.*
 
 ---
 
