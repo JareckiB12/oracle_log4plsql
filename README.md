@@ -230,23 +230,122 @@ docker compose restart vector-1 vector-2 vector-3
 
 ---
 
-## Java 21 Poller (`java-poller/`)
+## Java 21 Poller (`java-poller/`) — szczegółowy opis architektury, buforów i zabezpieczeń
 
-Lekka, bezframeworkowa implementacja pollera w **Java 21 LTS** (Virtual Threads + oficjalny `ojdbc11` + `HikariCP` + `Jackson` + `Micrometer`), zaprojektowana jako bezpośredni zamiennik Logstasha pod duże floty Oracle. Pełna dokumentacja audytu bezpieczeństwa i wdrożonych poprawek (Etapy 1–3) znajduje się w [`docs/java-poller-review.md`](docs/java-poller-review.md).
+Lekka, bezframeworkowa implementacja pollera w **Java 21 LTS** (Virtual Threads + oficjalny sterownik thin `ojdbc11` + `HikariCP` + `Jackson` + `Micrometer`), zaprojektowana jako bezpośredni, zasobooszczędny zamiennik Logstasha pod duże floty baz Oracle (100+ PDB). Pełna lista uwag z audytu kodu oraz status wdrożonych poprawek (Etapy 1–3) znajduje się w [`docs/java-poller-review.md`](docs/java-poller-review.md).
 
-* **Konfiguracja YAML (`java-poller/config/poller.yaml`)**: deklaratywne dziedziczenie `defaults → tiers → databases`, obsługa sekretów `${ENV_VAR}` (fail-fast przy braku zmiennej) oraz `file:/path/to/secret`, ścisła walidacja (`FAIL_ON_UNKNOWN_PROPERTIES`, nazwy baz, zakresy, deterministyczny jitter), opcjonalna strefa czasowa bazy `dbTimezone` (`AUTO` lub IANA, np. `Europe/Warsaw`) oraz **bezpieczny hot-reload bez restartu** (`POST http://localhost:8081/admin/reload` z oczekiwaniem na zakończenie starego workera i czyszczeniem metryk).
-* **Trwały bufor wysyłki — Append-Only Segment WAL + atomowy `checkpoints.json`**:
-  * Ramki binarne w `wal/seg-XXXXXXXX.wal` (magic + monotoniczny `batchId` + **CRC32** + metadane + skompresowany payload **`gzip`**) z `fsync` na każdym zapisie, `ReentrantLock` (bez pinningu Virtual Threads na JDK 21) oraz automatycznym `truncate` po błędzie zapisu (`ENOSPC`).
-  * **Kwarantanna uszkodzonych segmentów**: przy wykryciu błędu nagłówka lub CRC podczas recovery oryginalny segment jest kopiowany do `quarantine/` zanim nastąpi `truncate`.
-  * **Hybrydowa kolejka RAM/dysk (`ramQueueCapacity`)**: payloady powyżej limitu są doczytywane z dysku WAL przy wysyłce, co chroni JVM przed OOM przy długim przestoju downstreamu.
-  * Atomowy plik `checkpoints.json` (`.tmp` → `fsync` → `ATOMIC_MOVE`) z `nextBatchId`, kursorami `fetchedId` / `ackedId` oraz numerem **epoki (`epoch`)** chroniącym przed cofaniem kursora przez spóźnione `ack` po `TRUNCATE`.
-  * Natychmiastowe kasowanie w pełni potwierdzonych segmentów, backpressure z histerezą (`85%` / `70%` limitu dyskowego z uwzględnieniem rozmiaru DLQ) oraz **DLQ** (`dlq/` z unikalnymi nazwami `CREATE_NEW` + `fsync`) i ręcznym **replayem** (`GET /admin/dlq`, `POST /admin/dlq/replay[?db=...]`).
-* **Obsługa Oracle i błędów**:
-  * Osobna pula `HikariCP` (`readOnly=true`, natywne `Connection.isValid()`, `keepaliveTime=60s`, identyfikacja w `V$SESSION` jako `PROGRAM = 'java-poller'`) i Virtual Thread per PDB; jawna konwersja `LDATE` do UTC (`SYS_EXTRACT_UTC(FROM_TZ(...))`); `NUMTODSINTERVAL(?, 'SECOND')` z zatrzymaniem kursora na pierwszym wierszu młodszym niż `commitLagSeconds` oraz limit rozmiaru paczki liczony przed kompresją `gzip` (`CountingOutputStream`).
-  * Twarde timeouty (`CONNECT_TIMEOUT=5s`, `ReadTimeout=15s`, `queryTimeout=15s`), exponential backoff dla błędów przejściowych (`ORA-01109` PDB closed, `ORA-12514`, sieć), stan **`HALTED`** przy `onSequenceReset: warn_and_halt` oraz **natychmiastowe zamknięcie puli HikariCP i długa pauza dla `ORA-01017` / `ORA-28000`** (całkowicie zatrzymuje logowania w tle i chroni przed blokadą konta `FAILED_LOGIN_ATTEMPTS`).
-* **Obsługa awarii HAProxy i Vectora**: niezależny **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`) per endpoint, automatyczny failover z `primary` (`haproxy:8080`) na `fallback` (`vector-1/2/3:8080`) z powrotem na `primary` po recovery, DNS TTL `10 s` w JVM, automatyczny **split paczki na pół przy `HTTP 413`** (z poprawnym `minId`/`maxId` i `ackSplitParent`), szanowanie `Retry-After` (limit 300 s) przy `429` oraz zrzut `400`/`422` do DLQ bez blokowania `HALF_OPEN`.
-* **Endpointy diagnostyczne (`:8081`) i logowanie**: `/health/live`, `/health/ready`, `/status`, `/metrics` (Prometheus: m.in. `poller_db_lag_seconds`, `poller_buffer_oldest_batch_age_seconds`, `poller_buffer_disk_free_bytes`, `poller_buffer_dlq_bytes`, `poller_buffer_ram_cached_payloads`), `POST /admin/reload`, `GET /admin/dlq`, `POST /admin/dlq/replay`. Opcjonalne logi strukturalne JSON przez zmienną `POLLER_LOG_APPENDER=STDOUT_JSON` (`logstash-logback-encoder`).
-* **Zmierzone zużycie RAM w labie** (`./scripts/verify_pipeline.sh`): **`~184–240 MiB`** dla `java-poller` vs **`~1 512–1 940 MiB`** dla `logstash-tier1 + logstash-tier2` (~8× mniej RAM-u i ~5,7× mniej CPU przy większej liczbie obsłużonych zdarzeń).
+### 1. Architektura wewnętrzna i przepływ danych
+
+```text
+  Oracle PDB #1 .. #N (każda baza odizolowana: 1 Virtual Thread + własna pula HikariCP)
+         │  SELECT ... WHERE t.id > ? ORDER BY t.id ASC FETCH FIRST 50000 ROWS ONLY
+         ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │ DbPollerWorker (per PDB)                                                  │
+  │  • zatrzymanie na 1. zbyt młodym wierszu (commitLagSeconds)               │
+  │  • jawna konwersja LDATE → UTC (dbTimezone) + metryka lag_seconds         │
+  │  • BatchBuilder: streaming JSON → CountingOutputStream (limit) → GZIP     │
+  └─────────────────────────────────────┬─────────────────────────────────────┘
+                                        │ enqueue() [ReentrantLock + fsync]
+                                        ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │ SegmentWalBufferStore (trwały bufor at-least-once na /var/lib/poller)     │
+  │  • wal/seg-XXXXXXXX.wal   — ramki binarne (MAGIC + batchId + CRC32 + gz)  │
+  │  • wal/acked.log          — trwały dziennik potwierdzonych batchId        │
+  │  • checkpoints.json       — atomowy stan: nextBatchId + (epoch,fetched,   │
+  │                             acked) per PDB (.tmp → fsync → ATOMIC_MOVE)   │
+  │  • hybrydowa kolejka RAM  — payloadGz w RAM do ramQueueCapacity (512),    │
+  │                             powyżej: tylko (segId, offset, len) → odczyt  │
+  │                             z dysku WAL przy wysyłce (ochrona przed OOM)  │
+  │  • dlq/                   — poison pills (CREATE_NEW + fsync) + replay    │
+  │  • quarantine/            — kopia uszkodzonych segmentów przed truncate   │
+  └─────────────────────────────────────┬─────────────────────────────────────┘
+                                        │ poll() + loadPayload()
+                                        ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │ VectorHttpSender (8 Virtual Threads + JDK 21 HttpClient HTTP/1.1 + gzip)  │
+  │  • EndpointCircuitBreaker (CLOSED → OPEN → HALF_OPEN) per endpoint        │
+  │  • primary: HAProxy (:8080)  ──failover──►  fallback: vector-1/2/3 (:8080)│
+  │  • HTTP 200 OK → ack() | 413 → split na 2 połowy | 429 → Retry-After      │
+  │  • HTTP 400/422 (×3) → moveToDlq()                                        │
+  └───────────────────────────────────────────────────────────────────────────┘
+```
+
+### 2. Funkcjonalność i mechanizm odpytywania Oracle (`DbPollerWorker`)
+
+* **Pełna izolacja per baza**: każda skonfigurowana baza PDB uruchamia własny lekki **Virtual Thread** (Project Loom) oraz dedykowaną pulę **`HikariCP`** (`poolMaxSize=1`, `readOnly=true`, `keepaliveTime=60 s`, natywna walidacja JDBC4 `Connection.isValid()` zamiast `SELECT 1 FROM DUAL`). Awaria, powolne zapytanie lub okno serwisowe jednej bazy w żaden sposób nie blokuje pozostałych.
+* **Identyfikacja w `V$SESSION`**: każde połączenie ustawia właściwości JDBC `v$session.program=java-poller` oraz `v$session.module=log4plsql-poller`, dzięki czemu DBA natychmiast rozpoznaje sesje pollera w bazie.
+* **Szybki kursor bez `OFFSET` i bez pomijania wierszy**:
+  * Zapytanie używa wyłącznie klucza głównego `PK_TLOG` (`WHERE t.id > ? ORDER BY t.id ASC FETCH FIRST ? ROWS ONLY`, `fetchSize=1000`, `maxRowsPerPoll=50000`).
+  * Warunek dojrzałości (`CASE WHEN t.ldate < SYSDATE - NUMTODSINTERVAL(?, 'SECOND') THEN 1 ELSE 0 END AS is_mature`) nie filtruje wierszy w `WHERE` — worker **przerywa pętlę `ResultSet` na pierwszym wierszu młodszym niż `commitLagSeconds`** (domyślnie `2 s`) i nie przesuwa `fetchedId` dalej. Chroni to zarówno przed wyścigiem niezacommitowanych transakcji, jak i przed przeskoczeniem wiersza przy inwersji `LDATE` (np. na klastrze RAC z `CACHE NOORDER`).
+  * `NUMTODSINTERVAL(?, 'SECOND')` obsługuje dowolne wartości opóźnienia (także ≥ 100 s bez błędu `ORA-01873`).
+* **Jawna konwersja strefy czasowej do UTC**: kolumna `TLOG.LDATE` (typ `DATE` bez strefy) jest konwertowana w SQL przez `SYS_EXTRACT_UTC(FROM_TZ(CAST(t.ldate AS TIMESTAMP), COALESCE(?, TO_CHAR(SYSTIMESTAMP, 'TZH:TZM'))))`. Parametr `dbTimezone` w `poller.yaml` obsługuje wartość `AUTO` (offset z `SYSTIMESTAMP` serwera bazy) albo jawną strefę IANA (np. `Europe/Warsaw`).
+* **Adaptacyjny tryb *catch-up* i deterministyczny jitter**:
+  * Domyślne przesunięcie startu (jitter) wyliczane jest deterministycznie z hasha nazwy bazy (`Math.floorMod(name.hashCode(), pollIntervalSec)`), więc zmiana kolejności baz w pliku YAML nie powoduje ich przeładowania.
+  * Jeśli cykl pobrał pełny limit `maxRowsPerPoll` (50 000 wierszy), poller automatycznie skraca pauzę do **`250 ms`** i opróżnia zaległości pełną mocą (w teście Blackhole: **25 000 śr. EPS / 35 000 peak EPS** z 4 PDB).
+* **Budowanie paczek i pomiar rozmiaru przed kompresją**: `BatchBuilder` strumieniuje JSON bezpośrednio przez `CountingOutputStream` → `GZIPOutputStream`. Paczka jest zamykana po osiągnięciu `maxBatchEvents` (domyślnie `500`) lub `maxBatchBytes` (domyślnie `2 MB` **nieskompresowanego** JSON-a), co minimalizuje ryzyko `HTTP 413` po stronie Vectora.
+
+### 3. Bufory dyskowe, pamięć i gwarancje dostarczania (*at-least-once*)
+
+Wszystkie dane pobrane z Oracle są **najpierw utrwalane na dysku**, a dopiero potem przesuwany jest kursor `fetchedId` i dopiero po `HTTP 200 OK` z Vectora paczka jest zwalniana (`ackedId`):
+
+1. **Append-Only Segment WAL (`wal/seg-XXXXXXXX.wal`)**:
+   * Każda paczka zapisywana jest jako ramka binarna: `MAGIC (4 B "LPW1") | batchId (8 B) | CRC32 (4 B) | metaLen (4 B) | payloadLen (4 B) | FrameMeta JSON | payloadGz`, natychmiast utrwalana przez `FileChannel.force(false)` (`fsync`).
+   * Synchronizacja oparta jest na **`ReentrantLock`** (zamiast `synchronized`), co eliminuje *pinning* Virtual Threads na JDK 21 podczas operacji I/O.
+   * Gdy zapis ramki przerwie błąd dysku (np. `ENOSPC`), kanał jest natychmiast przycinany (`truncate`) do offsetu sprzed zapisu — kolejna ramka nigdy nie zostanie dopisana za uszkodzonymi bajtami.
+   * Po przekroczeniu `segmentMaxBytes` (domyślnie `16 MB`) segment jest zamykany i otwierany jest nowy; po potwierdzeniu ostatniej paczki z zamkniętego segmentu plik jest **natychmiast usuwany z dysku** (zero narzutu `VACUUM` / kompaktowania bazowego).
+2. **Dziennik potwierdzeń (`wal/acked.log`) i bezpieczne kompaktowanie**:
+   * Po otrzymaniu `HTTP 200 OK` sender najpierw trwale dopisuje `batchId` do `acked.log` (`fsync`), a dopiero potem oznacza go w zbiorze w RAM (`ackedBatchIds`) i aktualizuje `ackedId`.
+   * Gdy kolejka jest pusta (`queuedBatches == 0`), a `acked.log` przekroczy 256 KB, bufor **zawsze najpierw obraca i usuwa aktywny segment WAL**, a dopiero potem czyści `acked.log` — eliminuje to duplikaty po ewentualnym crashu.
+3. **Atomowe checkpointy i epoki (`checkpoints.json`)**:
+   * Plik zapisywany atomowo wzorcem `.tmp` → `FileChannel.force(true)` → `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`.
+   * Przechowuje globalny, monotoniczny licznik `nextBatchId` (przy recovery wyliczany jako `max(persisted, maxSegBatchId, maxAcked) + 1`, więc `batchId` nigdy nie powtórzy się po restarcie i nie zderzy ze starym `acked.log`) oraz stan każdej bazy: `{ epoch, fetchedId, ackedId }`.
+   * Pole `epoch` rośnie przy resecie checkpointu — spóźnione `ack` paczek ze starej epoki nie cofną kursora na stare maksimum.
+4. **Hybrydowa kolejka RAM + dysk (`ramQueueCapacity`)**:
+   * Aby uniknąć OOM przy długotrwałej awarii downstreamu (np. 1 GB danych w WAL), w pamięci RAM trzymane są tablice `payloadGz` wyłącznie dla pierwszych **`ramQueueCapacity`** (domyślnie `512`) paczek.
+   * Dla kolejnych paczek w kolejce leży wyłącznie lekki deskryptor `(segmentId, payloadOffset, payloadLength)`, a skompresowany payload jest doczytywany bezpośrednio z pliku segmentu WAL w momencie wysyłki (`loadPayload`).
+5. **Recovery po `SIGKILL` i kwarantanna uszkodzeń (`quarantine/`)**:
+   * Przy starcie poller skanuje wszystkie segmenty WAL, weryfikując `MAGIC`, granice ramki oraz sumę kontrolną **CRC32**.
+   * Jeśli wykryje uszkodzoną/urwaną ramkę, **kopiuje oryginalny plik do `quarantine/seg-XXXXXXXX-corrupt-<timestamp>.wal`** (logując `lastValidBatchId` i `validOffset`), przycina segment do ostatniej poprawnej ramki, usuwa w pełni potwierdzone segmenty i wstawia wszystkie niepotwierdzone paczki z powrotem do kolejki wysyłkowej.
+6. **Backpressure z histerezą (WAL + DLQ)**:
+   * Budżet dyskowy (`diskMaxMb`, domyślnie `1024 MB`) zlicza łącznie rozmiar segmentów WAL oraz plików DLQ (`totalDiskBytes + dlqBytes`).
+   * Po przekroczeniu **`85%`** (`backpressureHighWatermark`) wstrzymywany jest polling wszystkich baz (`state=BACKPRESSURED`, `/health/ready` zwraca `HTTP 503`), a wznawiany dopiero po spadku poniżej **`70%`** (`backpressureLowWatermark`).
+7. **Dead Letter Queue (`dlq/`) i operacyjny replay**:
+   * Paczki odrzucone trwale zapisywane są pod unikalną nazwą `dlq-<epochMs>-<batchId>-<uuid8>-<db>.json.gz` + `.meta.json` w trybie **`CREATE_NEW`** + `fsync` **zanim** paczka zostanie potwierdzona w `acked.log` (brak ryzyka nadpisania po restarcie ani pustego pliku po crashu).
+   * Operator może podejrzeć zawartość przez `GET /admin/dlq` i po naprawie przyczyny (np. poprawce VRL w Vectorze) jednym żądaniem `POST /admin/dlq/replay` (lub `POST /admin/dlq/replay?db=PDB_PAY_PROD`) przywrócić paczki z powrotem do aktywnej kolejki WAL.
+
+### 4. Zabezpieczenia przed awariami i błędami (macierz reakcji)
+
+| Scenariusz awarii / błędu | Mechanizm ochrony w `java-poller` | Efekt dla pozostałych baz i danych |
+|---|---|---|
+| **Awaria / zamknięcie 1 bazy Oracle** (`ORA-01109` PDB closed, `ORA-12514`, reset sieci, timeout) | Klasyfikacja `TRANSIENT` → twarde timeouty (`CONNECT_TIMEOUT=5 s`, `ReadTimeout=15 s`, `queryTimeout=15 s`) + exponential backoff (`5 s → 60 s` z jitterem ±20%). | Pozostałe bazy pracują bez przerw; baza wraca automatycznie po otwarciu PDB. |
+| **Błędne hasło / wygasłe konto Oracle** (`ORA-01017`, `ORA-28000`, `ORA-28001`, `ORA-01045`) | Klasyfikacja `AUTH` → **natychmiastowe zamknięcie i wyzerowanie puli `HikariDataSource`** (zatrzymuje również wątek housekeeping Hikari w tle!) + długa pauza **`900 s`** (`state=AUTH_PAUSED`). | **Chroni konto `LOGSTASH_RO` przed blokadą** przez politykę `FAILED_LOGIN_ATTEMPTS`; po podmianie hasła wystarczy `POST /admin/reload`. |
+| **Błąd uprawnień / brak tabeli** (`ORA-00942`, `ORA-00904`, `ORA-01031`) | Klasyfikacja `SCHEMA` → powolny backoff **`300 s`** + metryka `poller_db_errors_total{category="schema"}`. | Nie zalewa bazy nieudanymi zapytaniami co kilka sekund. |
+| **Pełny dysk / błąd I/O lokalnego WAL** | Dedykowana kategoria błędu **`BUFFER`** (`state=BUFFER_ERROR`, `truncate` urwanej ramki). | Nie jest mylony z awarią Oracle i nie otwiera Circuit Breakera zdrowych endpointów Vectora. |
+| **`TRUNCATE` + reset sekwencji `SQ_STLOG`** | Wykrycie `MAX(ID) < fetchedId` + licznik `poller_sequence_resets_total`. Dla `warn_and_halt`: prawdziwy stan **`HALTED`** (`poller_db_up=0`, zamknięcie puli). Dla `warn_and_reset`: zerowanie checkpointu + inkrementacja **`epoch`**. | Brak cichego gubienia nowych logów i brak cofania kursora przez spóźnione `ack`. |
+| **Awaria HAProxy (load balancera)** | Niezależny **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`) per endpoint (`circuitFailureThreshold=3`, `circuitOpenDurationMs=10 s`). Po otwarciu CB na `primary` ruch przełącza się automatycznie w round-robin na `fallback` (`vector-1/2/3`), a co `10 s` pojedyncza sonda `HALF_OPEN` sprawdza powrót HAProxy. DNS TTL w JVM = `10 s`. | Ciągłość dostarczania bez utraty paczek i automatyczny powrót na HAProxy po jego uruchomieniu. |
+| **Całkowita awaria HAProxy + wszystkich Vectorów** | Sender przechodzi na exponential backoff (`1 s → 30 s` z jitterem), paczki akumulują się bezpiecznie w Segment WAL na dysku (do `85%` limitu `diskMaxMb`, potem backpressure). | Zero utraty danych i stabilny RAM dzięki `ramQueueCapacity`. |
+| **Za duża paczka (`HTTP 413 Payload Too Large`)** | Zamyka `HALF_OPEN` (endpoint żyje), rozpakowuje i dzieli paczkę JSON na **2 równe połowy** z wyliczeniem dokładnych `minId`/`maxId`, wrzuca obie do WAL i zwalnia oryginał przez `ackSplitParent` (bez przedwczesnego przesuwania `ackedId`). Pojedyncze nierozbijalne zdarzenie > limit trafia do DLQ. | Brak zablokowania kolejki przez pojedynczy gigantyczny batch; poprawne checkpointy. |
+| **Przeciążenie downstreamu (`HTTP 429`)** | Respektuje nagłówek `Retry-After` (z bezpiecznym limitem max `300 s`) lub exponential backoff. | Łagodnie zwalnia wysyłkę bez zrywania gwarancji *at-least-once*. |
+| ***Poison pill* (`HTTP 400` / `422`)** | Zamyka `HALF_OPEN` (nie blokuje endpointu!), po `poisonPillMaxAttempts` (domyślnie `3`) przenosi paczkę do **`dlq/`** z obciętym body błędu (max 1 KB). | Jedna błędna paczka nie blokuje strumienia ani nie zawiesza Circuit Breakera. |
+| **Błąd w konfiguracji YAML / brak sekretu** | Ścisła walidacja (`FAIL_ON_UNKNOWN_PROPERTIES=true`, fail-fast dla brakujących `${VAR}` bez domyślnej, regex nazwy bazy `^[A-Z0-9_]+$` przeciw path traversal, maskowanie hasła w `toString()`). Walidacja przed startem HTTP. | Brak ryzyka startu z pustym hasłem (`ORA-01017`) ani „zombie JVM”. |
+| **Hot-reload bez restartu (`POST /admin/reload`)** | Czeka na czyste zakończenie starego workera (`Future.get(10 s)`), usuwa jego metryki z Micrometer, startuje nowy; raportuje `restart_required_for` dla zmian w `vector`/`buffer`/`httpPort`. | Brak równoległych duplikatów dla tej samej bazy i brak martwych serii w Prometheusie. |
+| **Crash JVM / OOM / `SIGTERM`** | `-XX:+ExitOnOutOfMemoryError` w `Dockerfile`, `catch (Throwable)` w wątkach roboczych, `stop_grace_period: 30s`. Graceful shutdown: stop Oracle → dokończenie aktywnych wysyłek HTTP (bez busy-spinu, reszta czeka w WAL) → `fsync` & close WAL → stop HTTP. | Szybkie, czyste zamykanie (~1,5 s) i bezstratne odtworzenie stanu po restarcie. |
+
+### 5. Endpointy HTTP (`:8081`), kluczowe metryki Prometheus i logowanie
+
+| Endpoint | Metoda | Opis |
+|---|---|---|
+| `/health/live` | `GET` | Liveness probe (`200 OK`, `{"status":"UP"}`). |
+| `/health/ready` | `GET` | Readiness probe (`200 OK` lub `503 Service Unavailable` gdy aktywny backpressure WAL). |
+| `/status` | `GET` | Pełny snapshot JSON: stan bufora WAL (`queued_batches`, `ram_cached_payloads`, `oldest_batch_age_sec`, `disk_bytes`, `disk_free_bytes`, `dlq_batches`, `dlq_bytes`), stan Circuit Breakerów i statystyki per baza PDB (`state`, `up`, `lag_seconds`, `epoch`, `fetched_id`, `acked_id`, `last_error`). |
+| `/metrics` | `GET` | Metryki Prometheus (Micrometer): `poller_events_fetched_total`, `poller_events_sent_total`, `poller_db_up`, `poller_db_lag_seconds`, `poller_db_poll_duration_seconds`, `poller_db_errors_total{category}`, `poller_sequence_resets_total`, `poller_buffer_disk_bytes`, `poller_buffer_disk_free_bytes`, `poller_buffer_queued_batches`, `poller_buffer_queued_events`, `poller_buffer_ram_cached_payloads`, `poller_buffer_oldest_batch_age_seconds`, `poller_buffer_backpressure_active`, `poller_buffer_dlq_batches`, `poller_buffer_dlq_bytes`, `poller_vector_requests_total`, `poller_vector_circuit_open`, `poller_vector_http_duration_seconds` + metryki JVM/GC/CPU. |
+| `/admin/reload` | `POST` | Przeładowanie `poller.yaml` bez restartu procesu (dodaje, aktualizuje lub usuwa workery PDB). |
+| `/admin/dlq` | `GET` | Lista plików i metadanych paczek znajdujących się w katalogu `dlq/`. |
+| `/admin/dlq/replay` | `POST` | Ponowne wrzucenie paczek z `dlq/` do kolejki WAL (opcjonalny filtr `?db=PDB_PAY_PROD`). |
+
+* **Logowanie**: domyślnie czytelny format tekstowy UTC (`STDOUT_TEXT`); ustawienie zmiennej środowiskowej `POLLER_LOG_APPENDER=STDOUT_JSON` przełącza logi na strukturalny JSON (`logstash-logback-encoder`).
+* **Zmierzone zużycie zasobów w labie**: **`~205–245 MiB RAM`** dla `java-poller` vs **`~1 390–1 940 MiB RAM`** dla `logstash-tier1 + logstash-tier2` (**5,7×–8,2× mniej RAM** i **3,5×–5,7× mniej CPU** przy szybszym starcie ~1,5 s vs 21–40 s).
 
 ---
 
