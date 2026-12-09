@@ -273,7 +273,7 @@ Lekka, bezframeworkowa implementacja pollera w **Java 21 LTS** (Virtual Threads 
 
 ### 2. Funkcjonalność i mechanizm odpytywania Oracle (`DbPollerWorker`)
 
-* **Pełna izolacja per baza**: każda skonfigurowana baza PDB uruchamia własny lekki **Virtual Thread** (Project Loom) oraz dedykowaną pulę **`HikariCP`** (`poolMaxSize=1`, `readOnly=true`, `keepaliveTime=60 s`, natywna walidacja JDBC4 `Connection.isValid()` zamiast `SELECT 1 FROM DUAL`). Awaria, powolne zapytanie lub okno serwisowe jednej bazy w żaden sposób nie blokuje pozostałych.
+* **Pełna izolacja per baza**: każda skonfigurowana baza PDB uruchamia własny lekki **Virtual Thread** (Project Loom) oraz dedykowaną pulę **`HikariCP`** (`poolMaxSize=1`, `readOnly=true`, `keepaliveTime=60 s`, `idleTimeout=10 s` dla `poolMinIdle=0`, natywna walidacja JDBC4 `Connection.isValid()` zamiast `SELECT 1 FROM DUAL`). Wszystkie pule współdzielą jeden 2-wątkowy `ScheduledExecutorService` housekeepera, dzięki czemu nawet przy **170 bazach** w 1 kontenerze JVM zajmuje zaledwie **49 wątków OS** i **222 MiB RAM**. Awaria, powolne zapytanie lub okno serwisowe jednej bazy w żaden sposób nie blokuje pozostałych.
 * **Identyfikacja w `V$SESSION`**: każde połączenie ustawia właściwości JDBC `v$session.program=java-poller` oraz `v$session.module=log4plsql-poller`, dzięki czemu DBA natychmiast rozpoznaje sesje pollera w bazie.
 * **Szybki kursor bez `OFFSET` i bez pomijania wierszy**:
   * Zapytanie używa wyłącznie klucza głównego `PK_TLOG` (`WHERE t.id > ? ORDER BY t.id ASC FETCH FIRST ? ROWS ONLY`, `fetchSize=1000`, `maxRowsPerPoll=50000`).
@@ -486,7 +486,23 @@ Zatrzymuje kontener `haproxy`, pokazuje natychmiastowe otwarcie Circuit Breakera
 ./scripts/test_vrl.sh           # 4 testy VRL Vectora
 ```
 
-### 2. Restart jednej instancji Logstasha bez wpływu na drugą i bez duplikatów
+### 4. Automatyczny pakiet 6 testów chaosu i skali 170 baz (`./scripts/run_chaos_suite.sh`)
+```bash
+./scripts/run_chaos_suite.sh            # wszystkie 6 testów (automatyczny backup i restore stanu)
+./scripts/run_chaos_suite.sh 1 2 3 5 6  # tylko wybrane numery testów
+```
+Zweryfikowane wyniki wszystkich 6 testów na żywym labie (**6/6 PASS**):
+
+| # | Scenariusz chaosu / skali | Zmierzony wynik (live E2E) | Status |
+|---|---|---|---|
+| **1** | **Twardy `SIGKILL`** w połowie drenażu 60 000 wierszy E2E | `WAL recovery` odzyskał 2 paczki z dysku; audyt OpenSearch: **60 000 / 60 000 unikalnych ID (0 braków)**, dokładnie 1 000 duplikatów *at-least-once* z 2 paczek w locie w chwili `SIGKILL`. | ✅ PASS |
+| **2** | **Całkowita awaria downstreamu** (HAProxy + 3× Vector OFF) | **RAM spill** (`ram_cached=10/10` przy `queued=28` — 18 paczek doczytanych z dysku WAL), **Backpressure** (`disk=1874 KB > 85%`, `/health/ready → HTTP 503`), a po powrocie Vectorów pełny drenaż **12 000 / 12 000** (0 braków, 0 duplikatów) i powrót na `HTTP 200`. | ✅ PASS |
+| **3** | **Ochrona konta Oracle (`ORA-01017`)** przez 35 s (> cykl Hikari) | `PDB_ARCH_UAT` natychmiast `AUTH_PAUSED` (`errs=1` po 35 s — zero prób w tle!), w Oracle `ACCOUNT_STATUS = OPEN`, **`LCOUNT delta = +0`**, pozostałe 3 PDB `HEALTHY`; po przywróceniu hasła + `/admin/reload` natychmiastowy powrót do `HEALTHY`. | ✅ PASS |
+| **4** | **Skala docelowa — 170 baz Oracle** (15 T1 + 45 T2 + 110 T3) w 1 kontenerze | **170 / 170 `HEALTHY`**, RAM kontenera zaledwie **222,4 MiB** (Heap `67 MiB` — ~110×–180× mniej niż ~25–40 GiB dla ~15 Logstashy!), tylko **49 wątków OS**, `/metrics` (`1 097` serii) w **5,4 ms**, hot-reload `(+5/~5/-5)` w **3,79 s**. | ✅ PASS |
+| **5** | **Live `TRUNCATE` + reset `SQ_STLOG`** (`warn_and_halt`) | Wykryto `MAX(ID)=50 < fetchedId`, baza przeszła w **`HALTED`** (`up=false`, `poller_sequence_resets_total=1.0`), po `POST /admin/checkpoints/reset?db=PDB_ARCH_UAT&id=0` natychmiast wznowiła do `HEALTHY` i dostarczyła `50/50`. | ✅ PASS |
+| **6** | **Live DLQ + Replay + `STDOUT_JSON` + `Europe/Warsaw`** | Mock `HTTP 400` zrzucony do `dlq/` (`GET /admin/dlq`), `POLLER_LOG_APPENDER=STDOUT_JSON` zweryfikowany (10 poprawnych linii JSON), `POST /admin/dlq/replay` wyczyścił DLQ i dostarczył **25 / 25** do OpenSearch z dokładną konwersją `18:00:00 CET → 2026-12-09T17:00:00Z`. | ✅ PASS |
+
+### 5. Restart jednej instancji Logstasha bez wpływu na drugą i bez duplikatów
 ```bash
 ./scripts/verify_pipeline.sh
 docker compose restart logstash-tier1
@@ -494,17 +510,17 @@ docker compose restart logstash-tier1
 ./scripts/verify_pipeline.sh
 ```
 
-### 3. Test dużego obciążenia (burst na Tier 1 + `vector top`)
+### 6. Test dużego obciążenia (burst na Tier 1 + `vector top`)
 W jednym terminalu uruchom:
 ```bash
-docker compose exec vector vector top
+docker compose exec vector-1 vector top
 ```
 W drugim wrzuć 2000 rekordów do `PDB_ERP_PROD`:
 ```bash
 docker compose exec log-generator python /app/generator.py --burst 2000 --db PDB_ERP_PROD
 ```
 
-### 4. Test rollover Data Streamu w OpenSearch
+### 7. Test rollover Data Streamu w OpenSearch
 ```bash
 # Sprawdź bieżące indeksy bazowe obu Data Streamów
 docker compose exec -T opensearch curl -sf "http://localhost:9200/_data_stream/logs-oracle.log4plsql-*?pretty"

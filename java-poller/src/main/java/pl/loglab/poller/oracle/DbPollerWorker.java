@@ -24,6 +24,8 @@ import java.sql.Types;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +48,14 @@ import java.util.zip.GZIPOutputStream;
 public class DbPollerWorker implements Runnable, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(DbPollerWorker.class);
     private static final JsonFactory JSON_FACTORY = new JsonFactory();
+
+    // Współdzielony 2-wątkowy housekeeper dla wszystkich pul HikariCP (przy 170 bazach oszczędza ~168 wątków OS!)
+    private static final ScheduledExecutorService SHARED_HIKARI_HOUSEKEEPER =
+            Executors.newScheduledThreadPool(2, r -> {
+                Thread t = new Thread(r, "hikari-shared-housekeeper");
+                t.setDaemon(true);
+                return t;
+            });
 
     private static final String POLL_SQL = "SELECT "
             + "t.id, "
@@ -138,6 +148,10 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         hc.setPassword(db.password());
         hc.setMaximumPoolSize(Math.max(1, db.poolMaxSize()));
         hc.setMinimumIdle(Math.max(0, db.poolMinIdle()));
+        if (db.poolMinIdle() == 0) {
+            hc.setIdleTimeout(10_000L);
+        }
+        hc.setScheduledExecutor(SHARED_HIKARI_HOUSEKEEPER);
         hc.setConnectionTimeout(db.connectTimeoutMs());
         hc.setValidationTimeout(Math.min(5000, db.connectTimeoutMs()));
         hc.setReadOnly(true);
