@@ -522,6 +522,34 @@ W przypadku Oracle kluczowym kryterium wyboru języka jest **oficjalny sterownik
 
 ---
 
+## Retencja i czyszczenie tabeli `LOG4PLSQL.TLOG` (na co zwrócić uwagę)
+
+Ani **Logstash**, ani **Java 21 Poller** nie usuwają ani nie modyfikują wierszy w Oracle — oba kolektory pracują wyłącznie w trybie **read-only** (`LOGSTASH_RO` ma nadany tylko `SELECT` na `TLOG`/`TLOGLEVEL`, a Java Poller dodatkowo otwiera połączenia z `readOnly=true`). Postęp odczytu śledzony jest wyłącznie po stronie kolektora za pomocą monotonicznego kursora `ID` (`last_run_<db>.yml` w Logstashu / `checkpoints.json` w Java Pollerze).
+
+### Zalecane (bezpieczne) sposoby czyszczenia na produkcji
+* **Partycjonowanie `TLOG` po `LDATE`** (partycje dzienne lub tygodniowe) + usuwanie starych partycji zadaniem `DBMS_SCHEDULER`:
+  * Zawsze używaj **`ALTER TABLE LOG4PLSQL.TLOG DROP PARTITION ... UPDATE GLOBAL INDEXES`** (lub indeksu lokalnego) — bez `UPDATE GLOBAL INDEXES` globalny indeks `PK_TLOG` przejdzie w stan **`UNUSABLE` (`ORA-01502`)**, blokując zarówno wpisy aplikacji `PLOG.*`, jak i odczyt pollera.
+  * Sekwencja `SQ_STLOG` rośnie nadal monotonicznie, więc checkpointy kolektorów działają bez żadnych przerw.
+* **Okresowy `DELETE` w paczkach** (`DELETE FROM LOG4PLSQL.TLOG WHERE LDATE < SYSDATE - N`): również nie cofa sekwencji `SQ_STLOG` i nie zakłóca kursora po `ID`.
+
+### Krytyczne kwestie, na które trzeba uważać przy i po czyszczeniu
+1. **Margines retencji vs opóźnienie / awaria kolektora**: nie usuwaj danych młodszych niż maksymalne okno przestoju kolektora (na produkcji zachowuj co najmniej **24–72 h** zapasu). Przed ręcznym czyszczeniem sprawdź, czy kolektor nadąża (`poller_db_lag_seconds`, `fetched_id == acked_id`, `queued_events == 0` w `/status`).
+2. **`TRUNCATE TABLE LOG4PLSQL.TLOG` bez resetu sekwencji `SQ_STLOG`**:
+   * Jest bezpieczny dla kursora po `ID` (nowe rekordy dostaną wyższe `ID` niż zapisany checkpoint), ale bez uprzedniego opróżnienia kolejki usuwa niepobrane wiersze z ostatnich sekund (`commitLagSeconds` + bieżący interwał pollingu).
+3. **`TRUNCATE` + cofnięcie sekwencji `SQ_STLOG` (lub odtworzenie bazy z backupu / klon PROD → UAT)**:
+   * Po cofnięciu `SQ_STLOG` nowe wiersze mają `ID` mniejsze niż zapisany checkpoint (`MAX(ID) < fetchedId`):
+   * **Java 21 Poller** wykrywa ten przypadek automatycznie (`checkSequenceReset` + metryka `poller_sequence_resets_total`):
+     * przy `onSequenceReset: warn_and_halt` *(zalecane na PROD)* zatrzymuje polling tej bazy w stanie **`HALTED`** (`poller_db_up=0`), wymagając świadomej decyzji operatora;
+     * przy `onSequenceReset: warn_and_reset` *(wygodne na UAT/DEV)* zeruje checkpoint i podbija numer epoki (`epoch`), dzięki czemu spóźnione `ack` starych paczek nie cofną kursora.
+   * **Logstash** nie wykrywa cofnięcia sekwencji — będzie cicho pomijał wszystkie nowe logi dopóki `SQ_STLOG` nie przekroczy zapisanego `:sql_last_value`. Po takim resecie trzeba **ręcznie usunąć lub wyzerować plik `/usr/share/logstash/state/last_run_<db>.yml`** i zrestartować daną instancję Logstasha.
+4. **Reset sekwencji `SQ_STLOG` bez usunięcia starych wierszy o wysokich `ID`**:
+   * Jeśli w tabeli pozostaną stare wiersze z wysokim `ID`, `MAX(ID)` nadal będzie równe lub większe niż checkpoint — żaden kursor `WHERE t.id > checkpoint` (ani detekcja `MAX(ID) < fetchedId`) nie wykryje nowych wierszy z niskimi `ID`. **Nigdy nie cofaj `SQ_STLOG` bez pełnego wyczyszczenia tabeli i świadomego zresetowania checkpointu.**
+5. **Kolizja analitycznego `doc_id` po resecie sekwencji**:
+   * OpenSearch Data Streams są *append-only* (`create`), więc ponowne pojawienie się tych samych numerów `ID` nie wywoła błędu zapisu, ale pole `doc_id = <SOURCE_DB>-tlog-<ID>` przestanie być unikalne w historii Data Streamu.
+6. **Reset w tym labie**: szybkie wyczyszczenie tabel `TLOG`, stanów Logstasha, WAL/checkpointów Java Pollera oraz indeksów OpenSearch wykonuje `./stop.sh --clean`.
+
+---
+
 ## Rozwiązywanie problemów (Troubleshooting)
 
 * **Logstash nie może połączyć się z Oracle**: sprawdź `docker compose logs logstash-tier1 logstash-tier2` oraz status Oracle `docker compose ps`. Jeśli zmieniłeś hasła w `.env` po utworzeniu wolumenu `oracle-data`, wykonaj `./stop.sh --clean && ./start.sh`.
