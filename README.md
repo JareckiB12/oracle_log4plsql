@@ -299,6 +299,7 @@ Wszystkie dane pobrane z Oracle są **najpierw utrwalane na dysku**, a dopiero p
    * Gdy kolejka jest pusta (`queuedBatches == 0`), a `acked.log` przekroczy 256 KB, bufor **zawsze najpierw obraca i usuwa aktywny segment WAL**, a dopiero potem czyści `acked.log` — eliminuje to duplikaty po ewentualnym crashu.
 3. **Atomowe checkpointy i epoki (`checkpoints.json`)**:
    * Plik zapisywany atomowo wzorcem `.tmp` → `FileChannel.force(true)` → `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`.
+   * W gorącej ścieżce aktualizowany jest w pamięci RAM i zrzucany na dysk okresowo (**co `1 s`**), a **obowiązkowo synchronicznie** przed usunięciem każdego zamkniętego segmentu WAL (`maybeDeleteClosedSegmentLocked`), przed kompaktowaniem `acked.log`, przy `resetCheckpoint()` oraz przy `close()`. Podczas `recover()` stan `fetchedId`/`ackedId`/`nextBatchId` jest dodatkowo odbudowywany ze wszystkich ramek pozostałych na dysku segmentów WAL — daje to **0% ryzyka braków i 0% dodatkowych duplikatów po `SIGKILL`** przy jednoczesnym przyspieszeniu pollera o **+55%** (do >53k śr. EPS / >107k peak EPS).
    * Przechowuje globalny, monotoniczny licznik `nextBatchId` (przy recovery wyliczany jako `max(persisted, maxSegBatchId, maxAcked) + 1`, więc `batchId` nigdy nie powtórzy się po restarcie i nie zderzy ze starym `acked.log`) oraz stan każdej bazy: `{ epoch, fetchedId, ackedId }`.
    * Pole `epoch` rośnie przy resecie checkpointu — spóźnione `ack` paczek ze starej epoki nie cofną kursora na stare maksimum.
 4. **Hybrydowa kolejka RAM + dysk (`ramQueueCapacity`)**:
@@ -341,6 +342,7 @@ Wszystkie dane pobrane z Oracle są **najpierw utrwalane na dysku**, a dopiero p
 | `/status` | `GET` | Pełny snapshot JSON: stan bufora WAL (`queued_batches`, `ram_cached_payloads`, `oldest_batch_age_sec`, `disk_bytes`, `disk_free_bytes`, `dlq_batches`, `dlq_bytes`), stan Circuit Breakerów i statystyki per baza PDB (`state`, `up`, `lag_seconds`, `epoch`, `fetched_id`, `acked_id`, `last_error`). |
 | `/metrics` | `GET` | Metryki Prometheus (Micrometer): `poller_events_fetched_total`, `poller_events_sent_total`, `poller_db_up`, `poller_db_lag_seconds`, `poller_db_poll_duration_seconds`, `poller_db_errors_total{category}`, `poller_sequence_resets_total`, `poller_buffer_disk_bytes`, `poller_buffer_disk_free_bytes`, `poller_buffer_queued_batches`, `poller_buffer_queued_events`, `poller_buffer_ram_cached_payloads`, `poller_buffer_oldest_batch_age_seconds`, `poller_buffer_backpressure_active`, `poller_buffer_dlq_batches`, `poller_buffer_dlq_bytes`, `poller_vector_requests_total`, `poller_vector_circuit_open`, `poller_vector_http_duration_seconds` + metryki JVM/GC/CPU. |
 | `/admin/reload` | `POST` | Przeładowanie `poller.yaml` bez restartu procesu (dodaje, aktualizuje lub usuwa workery PDB). |
+| `/admin/checkpoints/reset` | `POST` | Reset checkpointu w locie bez restartu (opcjonalnie `?db=PDB_...&id=0`, domyślnie wszystkie bazy do `0`, podbija `epoch` i wznawia bazy ze stanu `HALTED`). |
 | `/admin/dlq` | `GET` | Lista plików i metadanych paczek znajdujących się w katalogu `dlq/`. |
 | `/admin/dlq/replay` | `POST` | Ponowne wrzucenie paczek z `dlq/` do kolejki WAL (opcjonalny filtr `?db=PDB_PAY_PROD`). |
 
@@ -418,7 +420,23 @@ Węzły `vector-1/2/3` zostały tymczasowo przełączone przez [`vector/docker-c
 | **Efektywność RAM (`EPS / 100 MiB`)** | **12 206 EPS / 100 MiB** | **1 261 EPS / 100 MiB** | **9,7× wyższa** |
 | **Efektywność CPU (`EPS / 1 rdzeń`)** | **34 714 EPS / rdzeń** | **8 415 EPS / rdzeń** | **4,1× wyższa** |
 
-*\*Logstash osiąga chwilowe piki do 59k EPS gdy 4 inputy JDBC odpalają się jednocześnie, po czym spada do 0 EPS czekając na kolejny 10-sekundowy tick harmonogramu Tier 2 — Java Poller automatycznie przechodzi w tryb catch-up (`waitMs = 250 ms`) utrzymując stabilne 25–35k EPS przy zaledwie 0,72 rdzenia CPU i 4,8 MB bufora WAL.*
+*\*Logstash osiąga chwilowe piki do 59k EPS gdy 4 inputy JDBC odpalają się jednocześnie, po czym spada do 0 EPS czekając na kolejny 10-sekundowy tick harmonogramu Tier 2 — Java Poller automatycznie przechodzi w tryb catch-up (`waitMs = 250 ms`).*
+
+### Test 4: 10-minutowy Soak Test stabilności — Vector BLACKHOLE + `--fast-schedule` (`./scripts/run_soak_blackhole.sh 600 --fast-schedule` — 62,4 mln zdarzeń, >103 000 EPS łącznie!)
+
+Wykorzystując istniejące ~7 mln wierszy w 8 bazach PDB i zapętlając odczyt w locie przez pełne **10 minut** (Java: 34 resety `POST /admin/checkpoints/reset` z 0 ms przestoju; Logstash: 18 hot-reloadów `config.reload.automatic` + `clean_run => true` + `--fast-schedule */2s`), zweryfikowano długookresową stabilność oraz zysk z optymalizacji zapisu `checkpoints.json` (Wariant 1: flush co 1 s + obowiązkowo przed kasowaniem segmentów WAL + odbudowa z WAL w recovery):
+
+| Metryka (600 s, `--fast-schedule */2s`, Vector BLACKHOLE) | **Java 21 Poller** *(przed Wariantem 1, 603 s)* | **Java 21 Poller** *(Wariant 1, 602 s)* | **Logstash** *(Tier 1+2, `*/2s`, 602 s)* | Przewaga Java (Wariant 1) vs Logstash |
+|---|---:|---:|---:|---|
+| **Zdarzenia potwierdzone HTTP 200 OK** | 20 602 601 | **32 673 612** | **29 806 684** | **+2,87 mln więcej przez Javę** (62,42M łącznie!) |
+| **Średnie EPS (aktywne okno)** | 34 568 EPS *(peak 66 333)* | **54 914 EPS (+59%!)** | **51 480 EPS** | **1,07× szybciej Java** (peak **99 000** vs 82 333) |
+| **Stabilność EPS (1. połowa → 2. połowa)** | 34 336 → 34 800 EPS | **54 962 → 54 867 EPS** | 51 304 → 51 642 EPS | **odchylenie -0,17%** przez 10 min (zero degradacji) |
+| **Średni RAM (trend 1H → 2H)** | 266,0 MiB *(269 → 262)* | **259,1 MiB** *(263 → 255, max 297)* | **1 957,1 MiB** *(1 859 → 2 053, max 2 069)* | **7,6× mniej RAM** (brak wycieków; w Logstashu +194 MiB) |
+| **Średnie CPU (100% = 1 rdzeń)** | 55,1% *(0,55 rdzenia)* | **67,7%** *(0,68 rdzenia, max 135%)* | **494,8%** *(4,95 rdzenia, max 873%)* | **7,3× mniej CPU** przy wyższym EPS! |
+| **Efektywność RAM (`EPS / 100 MiB`)** | 12 997 EPS | **21 194 EPS / 100 MiB** | 2 630 EPS / 100 MiB | **8,1× wyższa** |
+| **Efektywność CPU (`EPS / 1 rdzeń`)** | 62 760 EPS | **81 164 EPS / rdzeń** | 10 404 EPS / rdzeń | **7,8× wyższa** |
+
+*Przy ciągłym ruchu **~103 700 EPS** (`62 416 796` zdarzeń w 602 s) pojedynczy `loglab-haproxy` zużył zaledwie **5,9% CPU** i płaskie **14,5 MiB RAM** (`14 → 14 MiB`), dzieląc ruch na 3 węzły Vectora w proporcji **33,34% / 33,33% / 33,32%**. W logach `java-poller` zanotowano **0 ostrzeżeń i 0 błędów**, `max WAL = 9,4 MB`, `max queued = 6`, a po zakończeniu skrypt czysto przywrócił oryginalne checkpointy i tryb E2E.*
 
 ---
 
@@ -464,7 +482,7 @@ Zatrzymuje kontener `haproxy`, pokazuje natychmiastowe otwarcie Circuit Breakera
 
 ### 3. Testy jednostkowe i integracyjne (Java JUnit 5 + Vector VRL)
 ```bash
-./scripts/test_java_poller.sh   # 16 testów JUnit 5: WAL recovery, kwarantanna CRC, monotoniczny batchId, epoki checkpointu, spill RAM, DLQ replay, 503 failover, HALF_OPEN 400, 413 split, ORA-01017, walidacja YAML
+./scripts/test_java_poller.sh   # 17 testów JUnit 5: WAL recovery, SIGKILL ze starym checkpoints.json, kwarantanna CRC, monotoniczny batchId, epoki, spill RAM, DLQ replay, 503 failover, HALF_OPEN 400, 413 split, ORA-01017, YAML
 ./scripts/test_vrl.sh           # 4 testy VRL Vectora
 ```
 

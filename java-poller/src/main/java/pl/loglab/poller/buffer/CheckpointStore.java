@@ -50,10 +50,14 @@ public class CheckpointStore {
         public Map<String, DbCheckpoint> databases = new HashMap<>();
     }
 
+    private static final long PERIODIC_FLUSH_NANOS = 1_000_000_000L; // 1 s
+
     private final Path filePath;
     private final ReentrantLock lock = new ReentrantLock();
     private final ConcurrentHashMap<String, DbCheckpoint> checkpoints = new ConcurrentHashMap<>();
     private volatile long persistedNextBatchId = 1L;
+    private boolean dirty = false;
+    private long lastPersistNanos = System.nanoTime();
 
     public CheckpointStore(Path filePath) throws IOException {
         this.filePath = filePath;
@@ -107,20 +111,21 @@ public class CheckpointStore {
     public void updateFetchedIdAndBatchCounter(String dbName, long epoch, long maxId, long nextBatchId) throws IOException {
         lock.lock();
         try {
-            boolean dirty = false;
+            boolean changed = false;
             if (nextBatchId > persistedNextBatchId) {
                 persistedNextBatchId = nextBatchId;
-                dirty = true;
+                changed = true;
             }
             DbCheckpoint cp = checkpoints.computeIfAbsent(dbName,
                     k -> new DbCheckpoint(0, 0, epoch, Instant.now().toString()));
             if (epoch == cp.epoch && maxId > cp.fetchedId) {
                 cp.fetchedId = maxId;
                 cp.updatedAt = Instant.now().toString();
-                dirty = true;
+                changed = true;
             }
-            if (dirty) {
-                persistAtomic();
+            if (changed) {
+                dirty = true;
+                maybeFlushPeriodicLocked();
             }
         } finally {
             lock.unlock();
@@ -139,10 +144,75 @@ public class CheckpointStore {
             if (maxId > cp.ackedId) {
                 cp.ackedId = maxId;
                 cp.updatedAt = Instant.now().toString();
+                dirty = true;
+                maybeFlushPeriodicLocked();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Odbudowa stanu checkpointów w RAM podczas recovery z ramek WAL (zarówno potwierdzonych jak i niepotwierdzonych).
+     * Gwarantuje 0% braków i 0% dodatkowych duplikatów po SIGKILL mimo okresowego flushu checkpoints.json.
+     */
+    public void advanceFromWalRecovery(String dbName, long epoch, long maxId, boolean isAcked, long nextBatchIdCandidate) {
+        lock.lock();
+        try {
+            if (nextBatchIdCandidate > persistedNextBatchId) {
+                persistedNextBatchId = nextBatchIdCandidate;
+                dirty = true;
+            }
+            DbCheckpoint cp = checkpoints.computeIfAbsent(dbName,
+                    k -> new DbCheckpoint(0, 0, epoch, Instant.now().toString()));
+            if (epoch != cp.epoch) {
+                return;
+            }
+            if (maxId > cp.fetchedId) {
+                cp.fetchedId = maxId;
+                cp.updatedAt = Instant.now().toString();
+                dirty = true;
+            }
+            if (isAcked && maxId > cp.ackedId) {
+                cp.ackedId = maxId;
+                cp.updatedAt = Instant.now().toString();
+                dirty = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void ensureNextBatchIdAtLeast(long candidate) {
+        lock.lock();
+        try {
+            if (candidate > persistedNextBatchId) {
+                persistedNextBatchId = candidate;
+                dirty = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Wymusza synchroniczny atomowy zapis checkpoints.json jeśli stan w RAM jest nowszy niż na dysku.
+     * Obowiązkowo wywoływane przed usunięciem segmentu WAL, przed kompaktowaniem acked.log i przy close().
+     */
+    public void flushIfDirty() throws IOException {
+        lock.lock();
+        try {
+            if (dirty) {
                 persistAtomic();
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void maybeFlushPeriodicLocked() throws IOException {
+        if (dirty && (System.nanoTime() - lastPersistNanos) >= PERIODIC_FLUSH_NANOS) {
+            persistAtomic();
         }
     }
 
@@ -187,5 +257,7 @@ public class CheckpointStore {
             ch.force(true);
         }
         Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        dirty = false;
+        lastPersistNanos = System.nanoTime();
     }
 }

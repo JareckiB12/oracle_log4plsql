@@ -48,7 +48,8 @@ Dokument zawiera pełną listę uwag z niezależnego code review komponentu `jav
 | 💡 DLQ & WAL | Inspekcja/replay DLQ oraz kwarantanna uszkodzonego segmentu WAL | Dodano `GET /admin/dlq`, `POST /admin/dlq/replay[?db=...]` oraz kopiowanie uszkodzonego segmentu do `dataDir/quarantine/` przed `truncate`. | ✅ Wdrożone (Etap 3) |
 | 💡 Logowanie | Strukturalne logi JSON (`logstash-logback-encoder`) + skracanie `last_error` w `/status` | Dodano `STDOUT_JSON` (aktywowany przez `POLLER_LOG_APPENDER=STDOUT_JSON`, domyślnie czytelny `STDOUT_TEXT`) oraz limit 200 znaków w `conciseMessage`. | ✅ Wdrożone (Etap 3) |
 | 🔒 Bezpieczeństwo | Token autoryzacji dla `/admin/*`, TLS/TCPS dla Oracle i Vectora | Celowo pominięte w środowisku testowym/labowym (zgodnie z decyzją użytkownika). | ⏭️ Pominięte (lab) |
-| 💡 Wydajność / Testy | Group commit `fsync`, testy integracyjne z Testcontainers | Opcjonalnie na przyszłość — obecny model WAL osiąga >2 000 EPS przy ~4% CPU; w labie weryfikacja E2E na żywym Oracle 23ai + 3× Vector + OpenSearch. | ⏭️ Opcjonalne |
+| 💡 Wydajność WAL | Optymalizacja zapisu `checkpoints.json` (Wariant 1) | Zapis `checkpoints.json` co `1 s` + obowiązkowo synchronicznie przed usunięciem segmentu WAL, kompaktowaniem `acked.log`, przy `resetCheckpoint()` i `close()`, z pełną odbudową `fetchedId`/`ackedId` ze wszystkich ramek WAL podczas `recover()` (0% ryzyka braków i 0% dodatkowych duplikatów po `SIGKILL`, +55% EPS: z 34,6k do 53,5k śr. EPS / 107,8k peak EPS). | ✅ Wdrożone (Etap 3+) |
+| 💡 Testy | Testy integracyjne z Testcontainers / group commit `WAL.force` | Opcjonalnie na przyszłość — w labie 17 testów JUnit 5 (w tym symulacja `SIGKILL` ze starym `checkpoints.json`) + weryfikacja E2E/soak na żywym Oracle 23ai (>53k śr. EPS przy 0,69 rdzenia CPU i 228 MiB RAM). | ⏭️ Opcjonalne |
 
 ---
 

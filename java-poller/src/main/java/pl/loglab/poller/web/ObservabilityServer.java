@@ -16,6 +16,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 
@@ -89,6 +90,62 @@ public class ObservabilityServer implements AutoCloseable {
             }
         });
 
+        server.createContext("/admin/checkpoints/reset", ex -> {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, Map.of("error", "Use POST /admin/checkpoints/reset[?db=PDB_...&id=0]"));
+                return;
+            }
+            try {
+                String query = ex.getRequestURI().getQuery();
+                String dbParam = extractQueryParam(query, "db");
+                String idParam = extractQueryParam(query, "id");
+                long targetId = 0L;
+                if (idParam != null && !idParam.isBlank()) {
+                    targetId = Long.parseLong(idParam);
+                    if (targetId < 0) {
+                        sendJson(ex, 400, Map.of("status", "error", "message", "id must be >= 0"));
+                        return;
+                    }
+                }
+
+                List<String> targets;
+                if (dbParam != null && !dbParam.isBlank()) {
+                    String norm = dbParam.trim().toUpperCase();
+                    if (!pollerManager.activeDatabaseNames().contains(norm)) {
+                        sendJson(ex, 404, Map.of("status", "error", "message", "Unknown active database: " + norm));
+                        return;
+                    }
+                    targets = List.of(norm);
+                } else {
+                    targets = pollerManager.activeDatabaseNames();
+                }
+
+                Map<String, Object> resetInfo = new LinkedHashMap<>();
+                for (String dbName : targets) {
+                    bufferStore.resetCheckpoint(dbName, targetId);
+                    pollerManager.clearHalt(dbName);
+                    resetInfo.put(dbName, Map.of(
+                            "epoch", bufferStore.getEpoch(dbName),
+                            "fetched_id", bufferStore.getFetchedId(dbName),
+                            "acked_id", bufferStore.getAckedId(dbName)
+                    ));
+                    log.info("Ręczny reset checkpointu przez API: db={}, newId={}, epoch={}",
+                            dbName, targetId, bufferStore.getEpoch(dbName));
+                }
+
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("status", "ok");
+                resp.put("reset_to_id", targetId);
+                resp.put("databases", resetInfo);
+                sendJson(ex, 200, resp);
+            } catch (NumberFormatException nfe) {
+                sendJson(ex, 400, Map.of("status", "error", "message", "Invalid numeric id parameter"));
+            } catch (Exception e) {
+                log.error("Błąd resetu checkpointów", e);
+                sendJson(ex, 500, Map.of("status", "error", "message", String.valueOf(e.getMessage())));
+            }
+        });
+
         server.createContext("/admin/dlq/replay", ex -> {
             if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
                 sendJson(ex, 405, Map.of("error", "Use POST /admin/dlq/replay"));
@@ -137,7 +194,7 @@ public class ObservabilityServer implements AutoCloseable {
 
     public void start() {
         server.start();
-        log.info("ObservabilityServer nasłuchuje na porcie {} (/health/live, /health/ready, /status, /metrics, /admin/reload, /admin/dlq, /admin/dlq/replay)",
+        log.info("ObservabilityServer nasłuchuje na porcie {} (/health/live, /health/ready, /status, /metrics, /admin/reload, /admin/checkpoints/reset, /admin/dlq, /admin/dlq/replay)",
                 server.getAddress().getPort());
     }
 

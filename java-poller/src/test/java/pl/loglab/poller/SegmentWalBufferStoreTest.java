@@ -286,4 +286,45 @@ class SegmentWalBufferStoreTest {
             assertEquals(1, store.getQueuedBatchCount());
         }
     }
+
+    @Test
+    void recoversExactFetchedAndAckedIdsFromWalWhenCheckpointsJsonIsStaleAfterCrash(@TempDir Path tempDir) throws Exception {
+        // Wariant 1: symulacja nagłego SIGKILL zanim okresowy flush (1s) zdąży zapisać checkpoints.json
+        PollerConfig.BufferConfig cfg = new PollerConfig.BufferConfig();
+        cfg.dataDir = tempDir.toString();
+
+        byte[] gz1 = VectorHttpSender.gzip("[{\"id\":10}]".getBytes(StandardCharsets.UTF_8));
+        byte[] gz2 = VectorHttpSender.gzip("[{\"id\":20}]".getBytes(StandardCharsets.UTF_8));
+        byte[] gz3 = VectorHttpSender.gzip("[{\"id\":30}]".getBytes(StandardCharsets.UTF_8));
+
+        // NIE wywołujemy close() — symulacja SIGKILL w <1s od startu!
+        SegmentWalBufferStore crashed = new SegmentWalBufferStore(cfg);
+        crashed.enqueue("PDB_PAY_PROD", "prod", "tier1", 0, 1, 10, 10, gz1);
+        crashed.enqueue("PDB_PAY_PROD", "prod", "tier1", 0, 11, 20, 10, gz2);
+        crashed.enqueue("PDB_PAY_PROD", "prod", "tier1", 0, 21, 30, 10, gz3);
+
+        QueuedBatch b1 = crashed.poll(1, TimeUnit.SECONDS);
+        QueuedBatch b2 = crashed.poll(1, TimeUnit.SECONDS);
+        crashed.ack(b1);
+        crashed.ack(b2);
+
+        // Potwierdź, że checkpoints.json nie zdążył się jeszcze zapisać na dysk (okno < 1s)
+        assertFalse(Files.exists(tempDir.resolve("checkpoints.json")),
+                "Przed upływem 1s checkpoints.json nie powinien być jeszcze zapisany");
+
+        // Recovery po SIGKILL MUSI odtworzyć dokładny fetchedId=30, ackedId=20, 1 paczkę w kolejce (bez duplikatów!) i nextBatchId>=4
+        try (SegmentWalBufferStore recovered = new SegmentWalBufferStore(cfg)) {
+            assertEquals(30, recovered.getFetchedId("PDB_PAY_PROD"));
+            assertEquals(20, recovered.getAckedId("PDB_PAY_PROD"));
+            assertEquals(1, recovered.getQueuedBatchCount());
+
+            QueuedBatch rem = recovered.poll(1, TimeUnit.SECONDS);
+            assertNotNull(rem);
+            assertEquals(21, rem.minId());
+            assertEquals(30, rem.maxId());
+
+            QueuedBatch next = recovered.enqueue("PDB_PAY_PROD", "prod", "tier1", 0, 31, 40, 10, gz1);
+            assertTrue(next.batchId() >= 4, "nextBatchId musi pozostać monotoniczne po recovery: " + next.batchId());
+        }
+    }
 }

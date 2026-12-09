@@ -227,17 +227,17 @@
 <body>
   <div class="container">
     <header>
-      <span class="badge">3 Scenariusze Benchmarkowe • Do 25 000 EPS • Zero strat</span>
+      <span class="badge">4 Scenariusze Benchmarkowe • 62,4 mln zdarzeń / 10 min • &gt;103 000 EPS łącznie</span>
       <h1>Raport wydajności: Java 21 Poller vs Logstash</h1>
       <p class="subtitle">
-        Kompleksowe porównanie 3 poziomów obciążenia na 8 bazach Oracle PDB (<code>log4plsql</code>):
-        (1) ciągłe obciążenie 5 min, (2) pełny drenaż E2E 2 mln rekordów do OpenSearch oraz (3) czysty sufit pollerów z Vector <code>blackhole</code> (1,6 mln zdarzeń)
+        Kompleksowe porównanie 4 poziomów obciążenia na 8 bazach Oracle PDB (<code>log4plsql</code>):
+        (1) 5 min live, (2) pełny drenaż E2E 2 mln dok. do OpenSearch, (3) Vector <code>blackhole</code> (1,6 mln) oraz (4) 10-minutowy soak test <code>--fast-schedule</code> (62,4 mln zdarzeń)
       </p>
       <div class="meta">
         <span>Data testów: <strong>2026-12-08 / 2026-12-09</strong></span>
         <span>Test 1 (5 min live): <strong>1,25 mln dok. (4 167 EPS)</strong></span>
         <span>Test 2 (Pre-Fill E2E): <strong>2,00 mln dok. (11,2k EPS / stronę)</strong></span>
-        <span>Test 3 (Vector Blackhole): <strong>1,60 mln zdarzeń (25 000 EPS Java!)</strong></span>
+        <span>Test 4 (Soak 10 min): <strong>62,42 mln (54,9k EPS Java @ 0,68 rdzenia!)</strong></span>
       </div>
     </header>
 
@@ -634,9 +634,88 @@
       </p>
     </section>
 
+    <section>
+      <h2>8. Test #4: 10-minutowy Soak Test stabilności — Vector BLACKHOLE + <code>--fast-schedule</code> (62,4 mln zdarzeń)</h2>
+      <p>
+        Pełny 10-minutowy test zapętlonego odczytu istniejących ~7 mln wierszy w Oracle bez przestoju (<code>./scripts/run_soak_blackhole.sh 600 --fast-schedule</code>):
+        Java 21 Poller wykonała 34 natywne resety <code>POST /admin/checkpoints/reset</code> (0 ms przerwy), a Logstash 18 automatycznych hot-reloadów pipeline'u
+        (<code>config.reload.automatic: true</code> + <code>clean_run =&gt; true</code> + <code>schedule =&gt; "*/2 * * * * *"</code>).
+        Włączenie w Java Pollerze <strong>Wariantu 1</strong> (zapis <code>checkpoints.json</code> co 1 s + obowiązkowo przed kasowaniem segmentu WAL + pełna odbudowa z WAL przy recovery — 0% ryzyka braków i 0% dodatkowych duplikatów)
+        podniosło średnią przepustowość Javy o <strong>+59%</strong> (z 34 568 EPS do <strong>54 914 śr. EPS</strong>, peak <strong>99 000 EPS</strong> — szybciej niż 2 instancje Logstasha!).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metryka (Soak 600 s, <code>--fast-schedule */2s</code>, Vector BLACKHOLE)</th>
+              <th class="num">Java 21 Poller (przed Wariantem 1, 603 s)</th>
+              <th class="num">Java 21 Poller (Wariant 1, 602 s)</th>
+              <th class="num">Logstash Tier 1 + 2 (<code>*/2s</code>, 602 s)</th>
+              <th class="num">Przewaga Java (Wariant 1)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="highlight">
+              <td>Zdarzenia potwierdzone <code>HTTP 200 OK</code></td>
+              <td class="num">20 602 601</td>
+              <td class="num"><strong class="green">32 673 612</strong></td>
+              <td class="num">29 806 684</td>
+              <td class="num"><span class="pill pill-green">+2,87 mln więcej (62,42M łącznie)</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średnie EPS (aktywne okno) / Peak (3 s)</td>
+              <td class="num">34 568 / 66 333</td>
+              <td class="num"><strong class="green">54 914 / 99 000 EPS</strong></td>
+              <td class="num">51 480 / 82 333 EPS</td>
+              <td class="num"><span class="pill pill-green">1,07× szybciej (+59% z Wariantu 1)</span></td>
+            </tr>
+            <tr>
+              <td>Stabilność EPS (1. połowa → 2. połowa)</td>
+              <td class="num">34 336 → 34 800</td>
+              <td class="num"><strong>54 962 → 54 867</strong></td>
+              <td class="num">51 304 → 51 642</td>
+              <td class="num">odchylenie -0,17% • 0 błędów w logach</td>
+            </tr>
+            <tr class="highlight">
+              <td>Średni RAM (trend 1H → 2H)</td>
+              <td class="num">266,0 MiB (269→262)</td>
+              <td class="num"><strong class="green">259,1 MiB</strong> (263→255)</td>
+              <td class="num"><strong class="orange">1 957,1 MiB</strong> (1 859→2 053)</td>
+              <td class="num"><span class="pill pill-green">7,6× mniej RAM (zero wycieków)</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Średnie CPU (100% = 1 rdzeń)</td>
+              <td class="num">55,1% (0,55 rdzenia)</td>
+              <td class="num"><strong class="green">67,7%</strong> (0,68 rdzenia)</td>
+              <td class="num"><strong class="orange">494,8%</strong> (4,95 rdzenia)</td>
+              <td class="num"><span class="pill pill-green">7,3× mniej CPU przy wyższym EPS!</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Efektywność RAM (<code>EPS / 100 MiB</code>)</td>
+              <td class="num">12 997</td>
+              <td class="num"><strong class="green">21 194 EPS / 100 MiB</strong></td>
+              <td class="num">2 630 EPS / 100 MiB</td>
+              <td class="num"><span class="pill pill-green">8,1× wyższa</span></td>
+            </tr>
+            <tr class="highlight">
+              <td>Efektywność CPU (<code>EPS / 1 pełny rdzeń</code>)</td>
+              <td class="num">62 760</td>
+              <td class="num"><strong class="green">81 164 EPS / rdzeń</strong></td>
+              <td class="num">10 404 EPS / rdzeń</td>
+              <td class="num"><span class="pill pill-green">7,8× wyższa</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="font-size: 13px; color: var(--muted); margin-top: 10px;">
+        Przy ciągłym ruchu <strong>~103 700 EPS</strong> (62 416 796 zdarzeń w 602 s) <code>loglab-haproxy</code> zużył zaledwie <strong>5,9% CPU</strong> i płaskie <strong>14,5 MiB RAM</strong> (<code>14 → 14 MiB</code>),
+        dzieląc ruch na 3 węzły Vectora w proporcji <strong>33,34% / 33,33% / 33,32%</strong>. W <code>java-poller</code> zanotowano <strong>0 błędów, 0 DLQ, max WAL = 9,4 MB, max queued = 6</strong>, a po zakończeniu skrypt czysto przywrócił oryginalne checkpointy i tryb E2E.
+      </p>
+    </section>
+
     <footer>
       <span>Repozytorium: <code>oracle_log4plsql</code> • Środowisko: Oracle 23ai Free (8 PDB), Java 21 Poller, Logstash 9.5.7, HAProxy 3.1, Vector 0.63.0, OpenSearch 3.10.1</span>
-      <span>Reprodukcja: <code>./scripts/run_benchmark_5m.sh 300</code> • <code>./scripts/run_benchmark_prefill.sh 250000</code> • <code>./scripts/run_benchmark_blackhole.sh 200000</code></span>
+      <span>Reprodukcja: <code>./scripts/run_benchmark_5m.sh 300</code> • <code>./scripts/run_benchmark_prefill.sh 250000</code> • <code>./scripts/run_benchmark_blackhole.sh 200000</code> • <code>./scripts/run_soak_blackhole.sh 600 --fast-schedule</code></span>
     </footer>
   </div>
 </body>

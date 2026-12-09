@@ -156,6 +156,7 @@ public class SegmentWalBufferStore implements BufferStore {
         long maxAckedId = acked.stream().mapToLong(Long::longValue).max().orElse(0L);
 
         List<Path> segments = listSegmentFiles();
+        List<Path> fullyAckedSegments = new ArrayList<>();
         long maxSegId = 0;
         long maxBatchId = 0;
         int recoveredBatches = 0;
@@ -211,8 +212,12 @@ public class SegmentWalBufferStore implements BufferStore {
                     lastValidBatchInSeg = batchId;
                     validOffset += HEADER_BYTES + (long) metaLen + payloadLen;
 
-                    if (!acked.contains(batchId)) {
-                        FrameMeta meta = MAPPER.readValue(metaBytes, FrameMeta.class);
+                    FrameMeta meta = MAPPER.readValue(metaBytes, FrameMeta.class);
+                    boolean isAcked = acked.contains(batchId);
+                    // Wariant 1: zawsze odbuduj fetchedId/ackedId z ramek WAL (ochrona przed nieaktualnym checkpoints.json po SIGKILL)
+                    checkpointStore.advanceFromWalRecovery(meta.dbName, meta.epoch, meta.maxId, isAcked, batchId + 1L);
+
+                    if (!isAcked) {
                         byte[] cached = null;
                         if (ramCachedPayloads.get() < ramQueueCapacity) {
                             cached = payloadGz;
@@ -234,8 +239,7 @@ public class SegmentWalBufferStore implements BufferStore {
             }
 
             if (unackedInSeg.isEmpty()) {
-                Files.deleteIfExists(segPath);
-                log.info("WAL recovery: usunięto w pełni potwierdzony segment {}", segPath.getFileName());
+                fullyAckedSegments.add(segPath);
             } else {
                 long segSize = Files.size(segPath);
                 segmentPendingCounts.put(segId, new AtomicInteger(unackedInSeg.size()));
@@ -252,13 +256,20 @@ public class SegmentWalBufferStore implements BufferStore {
             }
         }
 
-        // Pkt 1: nextBatchId nigdy się nie cofa (uwzględnia checkpoints.json, segmenty WAL i acked.log)
+        // Pkt 1 + Wariant 1: najpierw utrwal odzyskane checkpoints.json i nextBatchId, dopiero POTEM kasuj stare segmenty i acked.log!
         long safeNextBatchId = Math.max(
                 checkpointStore.getPersistedNextBatchId(),
                 Math.max(maxBatchId, maxAckedId) + 1L
         );
         nextBatchId.set(safeNextBatchId);
         activeSegmentId.set(maxSegId + 1);
+        checkpointStore.ensureNextBatchIdAtLeast(safeNextBatchId);
+        checkpointStore.flushIfDirty();
+
+        for (Path segPath : fullyAckedSegments) {
+            Files.deleteIfExists(segPath);
+            log.info("WAL recovery: usunięto w pełni potwierdzony segment {}", segPath.getFileName());
+        }
 
         if (recoveredBatches > 0) {
             log.info("WAL recovery zakończony: odzyskano {} paczek ({} zdarzeń, w RAM: {}), {} MB, nextBatchId={}",
@@ -533,6 +544,8 @@ public class SegmentWalBufferStore implements BufferStore {
         }
         AtomicInteger pending = segmentPendingCounts.get(segId);
         if (pending != null && pending.get() <= 0) {
+            // Wariant 1: ZAWSZE utrwal checkpoints.json przed usunięciem segmentu WAL z dysku!
+            checkpointStore.flushIfDirty();
             Path p = segmentPath(segId);
             Files.deleteIfExists(p);
             segmentPendingCounts.remove(segId);
@@ -551,6 +564,7 @@ public class SegmentWalBufferStore implements BufferStore {
         if (activeSegmentSize.get() > 0) {
             rotateSegmentLocked();
         }
+        checkpointStore.flushIfDirty();
         ackChannel.close();
         Files.deleteIfExists(ackLogPath);
         ackedBatchIds.clear();
@@ -804,6 +818,7 @@ public class SegmentWalBufferStore implements BufferStore {
     public void close() throws IOException {
         lock.lock();
         try {
+            checkpointStore.flushIfDirty();
             if (activeWalChannel != null && activeWalChannel.isOpen()) {
                 activeWalChannel.force(true);
                 activeWalChannel.close();

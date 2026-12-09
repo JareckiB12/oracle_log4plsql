@@ -154,6 +154,17 @@ public class PollerManager implements AutoCloseable {
         }
     }
 
+    public List<String> activeDatabaseNames() {
+        return workers.keySet().stream().sorted().toList();
+    }
+
+    public void clearHalt(String dbName) {
+        DbPollerWorker w = workers.get(dbName);
+        if (w != null) {
+            w.clearHalt();
+        }
+    }
+
     public List<Map<String, Object>> statusSnapshots() {
         return workers.values().stream()
                 .map(DbPollerWorker::statusSnapshot)

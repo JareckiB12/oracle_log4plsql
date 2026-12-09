@@ -408,6 +408,14 @@ public class DbPollerWorker implements Runnable, AutoCloseable {
         running.set(false);
     }
 
+    public void clearHalt() {
+        if (halted.compareAndSet(true, false)) {
+            stateLabel.set("RESUMING");
+            lastError.set(null);
+            log.info("[{}] Wznowiono poller po ręcznym resecie checkpointu.", db.name());
+        }
+    }
+
     public Map<String, Object> statusSnapshot() {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("name", db.name());
