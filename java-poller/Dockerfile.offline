@@ -1,0 +1,32 @@
+ARG BUILDER_IMAGE=maven:3.9.9-eclipse-temurin-21-alpine
+ARG RUNTIME_IMAGE=eclipse-temurin:21-jre-alpine
+
+FROM ${BUILDER_IMAGE} AS builder
+
+ARG MAVEN_ARGS=""
+
+WORKDIR /build
+COPY m2-offline /root/.m2/repository
+COPY pom.xml .
+COPY src ./src
+
+# Budowanie w 100% offline (bez dostępu do internetu)
+RUN mvn -B -o ${MAVEN_ARGS} clean package
+
+FROM ${RUNTIME_IMAGE}
+
+# Uwaga: eclipse-temurin:21-jre-alpine posiada wbudowany wget (BusyBox),
+# wystarczający dla healthchecka (wget -qO- ...) — nie wymaga `apk add` z sieci.
+RUN addgroup -S poller && adduser -S poller -G poller && \
+    mkdir -p /app /var/lib/poller /etc/poller && \
+    chown -R poller:poller /app /var/lib/poller /etc/poller
+
+WORKDIR /app
+COPY --from=builder /build/target/poller.jar /app/poller.jar
+
+USER poller
+
+VOLUME ["/var/lib/poller"]
+EXPOSE 8081
+
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-Dsun.net.inetaddr.ttl=10", "-jar", "/app/poller.jar"]

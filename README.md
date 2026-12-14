@@ -349,6 +349,68 @@ Wszystkie dane pobrane z Oracle są **najpierw utrwalane na dysku**, a dopiero p
 * **Logowanie**: domyślnie czytelny format tekstowy UTC (`STDOUT_TEXT`); ustawienie zmiennej środowiskowej `POLLER_LOG_APPENDER=STDOUT_JSON` przełącza logi na strukturalny JSON (`logstash-logback-encoder`).
 * **Zmierzone zużycie zasobów w labie**: **`~205–245 MiB RAM`** dla `java-poller` vs **`~1 390–1 940 MiB RAM`** dla `logstash-tier1 + logstash-tier2` (**5,7×–8,2× mniej RAM** i **3,5×–5,7× mniej CPU** przy szybszym starcie ~1,5 s vs 21–40 s).
 
+### 6. Budowanie w środowisku airgapped (100% offline)
+
+`java-poller` nie wymaga Oracle Instant Client ani żadnych bibliotek natywnych systemu (korzysta z czystego sterownika thin `ojdbc11` i składa pojedynczy fat-JAR `poller.jar`). Do budowania ze źródeł bez dostępu do internetu przygotowano dedykowany [`java-poller/Dockerfile.offline`](java-poller/Dockerfile.offline) oraz skrypt [`scripts/prepare_airgap_bundle.sh`](scripts/prepare_airgap_bundle.sh).
+
+#### Co trzeba pobrać i przenieść do airgapu
+* **Wariant Docker**:
+  * Obrazy bazowe (w architekturze docelowej, np. `linux/amd64`): `maven:3.9.9-eclipse-temurin-21-alpine` oraz `eclipse-temurin:21-jre-alpine`.
+  * Kompletne lokalne repozytorium Mavena (`m2-offline`) — wszystkie zależności z [`java-poller/pom.xml`](java-poller/pom.xml) (`ojdbc11`, `HikariCP`, `jackson-*`, `micrometer`, `slf4j`, `logback`, `logstash-logback-encoder`, `junit-jupiter`), ich zależności przechodnie oraz pluginy (`maven-surefire-plugin`, `maven-shade-plugin` i domyślne pluginy cyklu `clean package`).
+  * Źródła `java-poller/` (`pom.xml`, `src/`, `Dockerfile.offline`, `config/poller.yaml`).
+* **Wariant natywny (bez Dockera → sam `poller.jar`)**:
+  * **JDK 21** (do uruchomienia na produkcji wystarczy **JRE 21**) + **Apache Maven 3.9.9** *(ta sama wersja Mavena co przy generowaniu cache'a, aby zgadzały się domyślne wersje pluginów z Super POM)* + archiwum `java-poller-m2-offline.tar.gz` i źródła.
+
+#### Krok 1 — Przygotowanie i weryfikacja paczki na maszynie z internetem
+```bash
+# Pełna paczka (obrazy bazowe + kompletny cache Mavena + źródła + SHA256SUMS)
+./scripts/prepare_airgap_bundle.sh --platform linux/amd64
+
+# Tylko cache Mavena + źródła (np. pod build natywny JDK/Maven lub wewnętrzny registry obrazów)
+./scripts/prepare_airgap_bundle.sh --skip-images
+
+# Opcjonalnie z gotowym fat-JAR (poller.jar) i zbudowanym obrazem Docker
+./scripts/prepare_airgap_bundle.sh --with-prebuilt
+```
+Skrypt wykonuje pełny `mvn clean package` (wraz z testami JUnit 5), usuwa pliki `_remote.repositories` / `*.lastUpdated`, **weryfikuje build w 100% bez sieci** (`docker run --network none ... mvn -B -o` oraz `docker build --network none -f Dockerfile.offline`) i zapisuje paczkę wraz z `SHA256SUMS` w `dist/airgap-java-poller/`.
+
+> **Dlaczego osobny `Dockerfile.offline`?** Standardowy [`java-poller/Dockerfile`](java-poller/Dockerfile) wykonuje `mvn dependency:go-offline` oraz `apk add --no-cache wget` (co wymaga internetu). [`java-poller/Dockerfile.offline`](java-poller/Dockerfile.offline) kopiuje `m2-offline` do `/root/.m2/repository`, buduje z flagą `mvn -B -o` i pomija `apk add` (obraz `eclipse-temurin:21-jre-alpine` posiada już wbudowany `wget` z BusyBoxa wystarczający do healthchecka).
+
+#### Krok 2 — Budowanie w środowisku airgapped
+```bash
+# Weryfikacja sum kontrolnych
+cd airgap-java-poller
+sha256sum -c SHA256SUMS
+
+# --- Wariant Docker ---
+docker load -i java-poller-base-images.tar.gz
+tar -xzf java-poller-src.tar.gz
+tar -xzf java-poller-m2-offline.tar.gz -C java-poller
+
+docker build --network none \
+  -f java-poller/Dockerfile.offline \
+  -t oracle-log4plsql-java-poller:latest \
+  ./java-poller
+
+# Opcjonalnie: jeśli obrazy bazowe pochodzą z wewnętrznego registry (Harbor/Artifactory):
+# docker build --network none \
+#   --build-arg BUILDER_IMAGE=registry.internal/maven:3.9.9-eclipse-temurin-21-alpine \
+#   --build-arg RUNTIME_IMAGE=registry.internal/eclipse-temurin:21-jre-alpine \
+#   -f java-poller/Dockerfile.offline -t oracle-log4plsql-java-poller:latest ./java-poller
+
+# --- Wariant natywny (bez Dockera: JDK 21 + Maven 3.9.9) ---
+tar -xzf java-poller-src.tar.gz
+tar -xzf java-poller-m2-offline.tar.gz -C java-poller
+cd java-poller
+mvn -B -o -Dmaven.repo.local=./m2-offline clean package
+
+POLLER_CONFIG=/etc/poller/poller.yaml \
+ORACLE_RO_PASSWORD='...' \
+java -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError \
+     -Dsun.net.inetaddr.ttl=10 -jar target/poller.jar
+```
+*(Jeśli w airgapie działa wewnętrzny Nexus/Artifactory z lustrem Maven Central, zamiast `m2-offline` i flagi `-o` wystarczy przekazać własny `settings.xml`.)*
+
 ---
 
 ## Monitoring (Prometheus + Grafana + HAProxy Stats)

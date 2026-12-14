@@ -2,5 +2,7 @@
 output/*.ndjson
 output/*.log
 java-poller/target/
+java-poller/m2-offline/
+dist/
 __pycache__/
 *.pyc
